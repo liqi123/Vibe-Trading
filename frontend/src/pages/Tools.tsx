@@ -59,6 +59,13 @@ const TOOLS = [
     color: "text-red-500",
   },
   {
+    to: "/attack-direction",
+    icon: Flame,
+    title: "盘中进攻方向",
+    desc: "东财涨停池按行业聚合的攻击顺序，实时看资金往哪个板块攻",
+    color: "text-red-500",
+  },
+  {
     to: "/calc-tools",
     icon: Calculator,
     title: "计算工具",

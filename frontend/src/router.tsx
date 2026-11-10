@@ -109,6 +109,9 @@ const IntradayAnalysis = lazy(() =>
 const MarketLadder = lazy(() =>
   import("@/pages/MarketLadder").then((m) => ({ default: m.MarketLadder })),
 );
+const AttackDirection = lazy(() =>
+  import("@/pages/tools/AttackDirection").then((m) => ({ default: m.AttackDirection })),
+);
 const VolumeRank = lazy(() =>
   import("@/pages/VolumeRank").then((m) => ({ default: m.VolumeRank })),
 );
@@ -170,6 +173,7 @@ export const router = createBrowserRouter([
       { path: "/stock-analysis", element: wrap(StockAnalysis) },
       { path: "/czsc-analysis", element: wrap(CzscAnalysis) },
       { path: "/market-ladder", element: wrap(MarketLadder) },
+      { path: "/attack-direction", element: wrap(AttackDirection) },
       { path: "/volume-rank", element: wrap(VolumeRank) },
       { path: "/gainers", element: wrap(Gainers) },
       { path: "/intraday-analysis", element: wrap(IntradayAnalysis) },

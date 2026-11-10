@@ -282,6 +282,10 @@ register_tgb_routes(app)
 from src.api.gainers_routes import register_gainers_routes  # noqa: E402
 register_gainers_routes(app)
 
+# --- 盘中进攻方向（东财涨停池按行业聚合攻击顺序） ---
+from src.api.attack_direction_routes import register_attack_direction_routes  # noqa: E402
+register_attack_direction_routes(app)
+
 # --- 网页版 LLM 自动化（豆包/DeepSeek/Kimi，Playwright）---
 from src.api.llm_web_routes import register_llm_web_routes  # noqa: E402
 register_llm_web_routes(app)
