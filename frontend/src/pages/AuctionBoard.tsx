@@ -1,6 +1,6 @@
-import { useEffect, useState, useCallback, Fragment, useRef } from "react";
+import { useEffect, useState, useCallback, Fragment, useRef, type ReactNode } from "react";
 import { toast } from "sonner";
-import { RefreshCw, Zap, TrendingUp, TrendingDown, BarChart3, Calendar, Eye, Plus, Trash2, Sparkles, Camera, Search, Bot, ArrowUpRight, ChevronDown, ExternalLink, Flame } from "lucide-react";
+import { RefreshCw, Zap, TrendingUp, TrendingDown, BarChart3, Calendar, Plus, Trash2, Sparkles, Camera, Search, Bot, ArrowUpRight, ChevronDown, ExternalLink, Flame } from "lucide-react";
 import { api } from "@/lib/api";
 import { RunLogPanel } from "@/components/RunLogPanel";
 import { useLLMWebAsk } from "@/hooks/useLLMWebAsk";
@@ -42,6 +42,94 @@ interface HotStock {
   score?: Record<string, unknown> | null;
 }
 
+interface StrategyColumn {
+  key: string; label: string; num?: boolean;
+}
+interface StrategyStat { label: string; value: string | number; tone?: string; }
+interface StrategyData {
+  ok: boolean; date: string; strategy: string; title: string; conditions: string;
+  stats: StrategyStat[]; columns: StrategyColumn[]; rows: Record<string, any>[];
+  error: string; note?: string; extra?: Record<string, any>; judge_counts?: Record<string, number>;
+}
+const STRATEGY_KEYS = ["firstboard", "sanbanfu", "yijin2", "erjin3"] as const;
+type StrategyKey = typeof STRATEGY_KEYS[number];
+const STRATEGY_TABS: { key: StrategyKey; label: string }[] = [
+  { key: "firstboard", label: "首板公式" },
+  { key: "sanbanfu", label: "竞价三板斧" },
+  { key: "yijin2", label: "一进二" },
+  { key: "erjin3", label: "二进三" },
+];
+
+function UmCurve({ points }: { points: any[] }) {
+  // 竞价图（仿通达信竞价界面）：
+  //   上区=未匹配量，红绿柱一律从轴"向下"垂（红=买单未匹配，绿=卖单未匹配）；
+  //   下区=已匹配量，红绿柱一律从轴"向上"长（红=买成交，绿=卖成交）。
+  //   红绿只表方向，不决定朝向。柱紧密相连成连续面积。
+  if (!points || points.length === 0) return <span className="text-xs text-muted-foreground">无红绿柱数据</span>;
+  const W = 640, H = 168;
+  const priceTop = 2, priceH = 26;                    // 顶部价格线区
+  const umBase = 32, mtBase = 158;                    // 上区轴(向下垂) / 下区轴(向上长)
+  const areaH = 55;                                   // 两区共用标尺下的满格像素高度(一致才可比)
+  const t0 = 9 * 3600 + 15 * 60, t1 = 9 * 3600 + 25 * 60;
+  const secOf = (ts: string) => { const [h, m, s] = ts.split(':').map(Number); return h * 3600 + m * 60 + (s || 0); };
+  const xOf = (ts: string) => ((secOf(ts) - t0) / (t1 - t0)) * W;
+  const ums = points.map(p => Number(p.unmatched) || 0);
+  const matched = points.map(p => Number(p.matched) || 0);
+  const prices = points.map(p => Number(p.price) || 0);
+  const validPrices = prices.filter(x => x > 0);
+  const pMin = Math.min(...validPrices), pMax = Math.max(...validPrices);
+  const pRange = pMax - pMin || 1;
+  const n = points.length;
+  const step = W / n;
+  const barW = step + 0.6;
+  // matched 是国内竞价快照的"虚拟匹配量"(时点值,非累计——实测有20次下降)，直接用原值画。
+  // 两区共用同一标尺：取未匹配峰值与匹配峰值的较大者，满格高度都是 areaH。
+  // 九阳尾段：未匹配1951 vs 匹配47852(24.5倍)→下柱远高于上柱，与软件图一致。
+  const umMax = Math.max(1, ...ums.map(Math.abs));
+  const matchMax = Math.max(1, ...matched);
+  const sharedMax = Math.max(umMax, matchMax);
+  // 上区未匹配：一律向下；颜色红买绿卖
+  const umBars = points.map((_, i) => {
+    const um = ums[i];
+    const h = (Math.abs(um) / sharedMax) * areaH;
+    return <rect key={`u${i}`} x={i * step} y={umBase} width={barW} height={Math.max(0.4, h)}
+      fill={um > 0 ? "#dc2626" : um < 0 ? "#16a34a" : "#999"} opacity={0.8} />;
+  });
+  // 下区已匹配：一律向上，高度=matched时点原值/共用标尺；颜色跟随未匹配方向(红买/绿卖)
+  const matchBars = points.map((_, i) => {
+    const h = (matched[i] / sharedMax) * areaH;
+    const um = ums[i];
+    return <rect key={`m${i}`} x={i * step} y={mtBase - h} width={barW} height={Math.max(0.4, h)}
+      fill={um > 0 ? "#dc2626" : um < 0 ? "#16a34a" : "#999"} opacity={0.7} />;
+  });
+  const line = points.map((_, i) => {
+    const price = prices[i];
+    if (price <= 0) return null;
+    const x = i * step + step / 2;
+    const y = priceTop + ((pMax - price) / pRange) * priceH;
+    return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+  }).filter(Boolean).join(" ");
+  const x920 = xOf('09:20:00');
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} preserveAspectRatio="none"
+      role="img" aria-label="竞价图：上区未匹配量向下，下区已匹配量向上，红买绿卖">
+      <rect x={0} y={0} width={W} height={priceTop + priceH + 2} fill="#fafafa" />
+      <line x1={0} x2={W} y1={umBase} y2={umBase} stroke="#666" strokeWidth={0.7} />
+      <line x1={0} x2={W} y1={mtBase} y2={mtBase} stroke="#666" strokeWidth={0.7} />
+      <line x1={x920} x2={x920} y1={0} y2={mtBase} stroke="#e24b4a" strokeWidth={0.8} strokeDasharray="3 2" />
+      {umBars}
+      {matchBars}
+      <path d={line} fill="none" stroke="#2563eb" strokeWidth={1.1} />
+      <text x={x920 + 3} y={priceTop + 8} fontSize={9} fill="#c0392b">9:20 不可撤单</text>
+      <text x={2} y={umBase + 9} fontSize={8} fill="#888">未匹配量(一律向下 · 红买单/绿卖单) 峰值{umMax.toLocaleString()}手</text>
+      <text x={2} y={mtBase - areaH - 2} fontSize={8} fill="#888">已匹配量(一律向上 · 红买/绿卖) 时点峰值{matchMax.toLocaleString()}手 · 共用标尺满格{sharedMax.toLocaleString()}手</text>
+      <text x={2} y={H - 2} fontSize={9} fill="#888">9:15</text>
+      <text x={x920 - 10} y={H - 2} fontSize={9} fill="#888">9:20</text>
+      <text x={W - 24} y={H - 2} fontSize={9} fill="#888">9:25</text>
+    </svg>
+  );
+}
+
 function volClass(v: number) {
   if (v > 0) return "text-red-600";
   if (v < 0) return "text-green-600";
@@ -61,7 +149,7 @@ export function AuctionBoard() {
   const [loading, setLoading] = useState(true);
   const [collecting, setCollecting] = useState(false);
   const [snapshotting, setSnapshotting] = useState(false);
-  const [tab, setTab] = useState<"limitup" | "compare" | "expectation" | "concept" | "ai" | "gapup" | "hot100">("limitup");
+  const [tab, setTab] = useState<"limitup" | "compare" | "expectation" | "concept" | "ai" | "gapup" | "hot100" | "firstboard" | "sanbanfu" | "yijin2" | "erjin3">("limitup");
   const [limitUpData, setLimitUpData] = useState<{
     prev_limitup: any[];
     today_limitup: any[];
@@ -271,6 +359,17 @@ export function AuctionBoard() {
   const [gapUpLoading, setGapUpLoading] = useState(false);
   const [hotData, setHotData] = useState<HotStock[] | null>(null);
   const [hotLoading, setHotLoading] = useState(false);
+  // 四大策略选股
+  const [strategyData, setStrategyData] = useState<StrategyData | null>(null);
+  const [strategyLoading, setStrategyLoading] = useState(false);
+  const [strategyForceRunning, setStrategyForceRunning] = useState(false);
+  const [pipelining, setPipelining] = useState(false);
+  // 三板斧逐只 LLM 竞价分析
+  const [llmAnalysis, setLlmAnalysis] = useState<Record<string, any>>({});
+  const [llmLoading, setLlmLoading] = useState(false);
+  // 红绿柱完整曲线：code -> 点序列；默认全部展开
+  const [umDetail, setUmDetail] = useState<Record<string, any[]>>({});
+  const [umCollapsed, setUmCollapsed] = useState<Record<string, boolean>>({});
 
   const fetchDates = async (selectLatest = false): Promise<string | null> => {
     try {
@@ -465,6 +564,304 @@ export function AuctionBoard() {
     finally { setHotLoading(false); }
   };
 
+  const fetchStrategy = async (key: StrategyKey, force = false) => {
+    // 仅在主动「重新计算」(force=true) 时清空数据并展示 loading；
+    // 进页面/切日期(force=false) 只读缓存，保留旧数据，
+    // 避免每次进入都闪出「正在运行策略脚本」的误导提示。
+    if (force) { setStrategyData(null); setStrategyForceRunning(true); }
+    else setStrategyForceRunning(false);
+    setStrategyLoading(true);
+    try {
+      const dArg0 = selectedDate || dates[0]?.date || "";
+
+      // 三板斧：仅点「重新计算」(force=true) 时才检查并补采选池快照——
+      // 若当日尚无逐笔判定缓存（9:15-25 快照未采集），先跑全链路：
+      // 筛出选池 → 采集选池个股快照 → 逐笔判定，让表格带上每只票的具体判断描述。
+      // 进入页面/切换日期(force=false) 只读已有缓存，不触发耗时采集。
+      if (force && key === "sanbanfu") {
+        let hasJudge = false;
+        try {
+          const jd = await api.tools.get<any>(
+            `/auction/tick-judge?date=${encodeURIComponent(dArg0)}`);
+          hasJudge = !!(jd?.ok !== false && jd?.rows?.length);
+        } catch { hasJudge = false; }
+        if (!hasJudge) {
+          // 无判定缓存 → 先采集选池快照（幂等，已有则跳过）
+          try {
+            const pipe = await api.tools.post<any>("/auction/pipeline", dArg0 ? { date: dArg0 } : {});
+            if (pipe?.ok === false || pipe?.error) {
+              toast.warning(`选池快照采集未完成：${pipe?.error || pipe?.detail || "未知原因"}，判定描述可能缺失`);
+            }
+          } catch { toast.warning("选池快照采集失败，判定描述可能缺失"); }
+        }
+      }
+
+      const q = selectedDate ? `?date=${encodeURIComponent(selectedDate)}` : "";
+      const forceQ = force ? `${q ? "&" : "?"}force=1` : "";
+      const data = await api.tools.get<StrategyData>(`/auction/strategy/${key}${q}${forceQ}`);
+      setStrategyData(data);
+      // 三板斧：并发拉取每只票的红绿柱完整曲线（默认展开面板）
+      if (key === "sanbanfu" && data?.ok && data.rows?.length) {
+        const dArg = data.date || selectedDate;
+        const results = await Promise.all(data.rows.map(async (r: any) => {
+          try {
+            const det = await api.tools.get<any>(
+              `/auction/tick-judge/detail?date=${encodeURIComponent(dArg)}&code=${encodeURIComponent(r.code)}`);
+            return [r.code, det?.points || []] as [string, any[]];
+          } catch { return [r.code, []] as [string, any[]]; }
+        }));
+        setUmDetail(Object.fromEntries(results));
+        setUmCollapsed({}); // 默认全部展开
+        // 只读 LLM 分析缓存，不触发生成（生成需点按钮）
+        if (dArg) fetchLlmAnalysis(dArg);
+      }
+    } catch (e: any) {
+      setStrategyData({ ok: false, date: selectedDate, strategy: key, title: "", conditions: "",
+        stats: [], columns: [], rows: [], error: e?.message || String(e) });
+    }
+    finally { setStrategyLoading(false); }
+  };
+
+  // 读取三板斧逐只 LLM 竞价分析缓存（进页面只读，不触发生成）
+  const fetchLlmAnalysis = async (d: string) => {
+    if (!d) return;
+    try {
+      const data = await api.tools.get<any>(`/auction/tick-judge/llm?date=${encodeURIComponent(d)}`);
+      if (data?.ok !== false) {
+        setLlmAnalysis(Object.fromEntries((data.rows || []).map((r: any) => [r.code, r])));
+      } else {
+        setLlmAnalysis({});
+      }
+    } catch { setLlmAnalysis({}); }
+  };
+
+  // 点按钮才跑 LLM 逐只分析（30-60秒），完成后刷新缓存
+  const runLlmAnalysis = async () => {
+    setLlmLoading(true);
+    try {
+      const data = await api.tools.post<any>(
+        `/auction/tick-judge/llm/run?date=${encodeURIComponent(selectedDate || "")}`);
+      if (data?.ok === false) {
+        toast.error(data.error || "LLM 分析失败");
+      } else {
+        toast.success(`LLM 分析完成 ${data.rows?.length || 0} 只`);
+        setLlmAnalysis(Object.fromEntries((data.rows || []).map((r: any) => [r.code, r])));
+      }
+    } catch (e: any) { toast.error(`LLM 分析请求失败: ${e.message || e}`); }
+    finally { setLlmLoading(false); }
+  };
+
+  const renderStrategyTable = (rows: any[], groupLabel: string, isElim: boolean) => {
+    const cols = strategyData?.columns || [];
+    return (
+<div className={'border rounded-lg bg-card overflow-hidden ' + (isElim ? 'opacity-70' : '')}>
+        <div className="border rounded-lg bg-card overflow-hidden">
+          <div className="px-4 py-3 border-b bg-muted/30 text-sm font-medium">
+            {groupLabel}（{rows.length} 只）
+            <span className="ml-2 text-xs font-normal text-muted-foreground">涨为红 / 跌为绿</span>
+          </div>
+          {rows.length === 0 ? (
+            <div className="p-10 text-center text-muted-foreground text-sm">当日无符合该策略条件的候选股</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-muted/50 text-xs">
+                  <tr>
+                    {cols.map(col => (
+                      <th key={col.key} className={`px-3 py-2 font-medium ${col.num ? "text-right" : "text-left"}`}>{col.label}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row, i) => (
+                    <Fragment key={`${row.code}-${i}`}>
+                    <tr onClick={() => setUmCollapsed(p => ({ ...p, [row.code]: !p[row.code] }))}
+                      className="border-t hover:bg-muted/30 transition-colors cursor-pointer">
+                      {cols.map(col => {
+                        const v = row[col.key];
+                        const isNum = col.num;
+                        const isPct = col.label.includes("%");
+                        // 涨跌着色：涨幅类字段按正负着色
+                        const colorize = isNum && (col.key === "g" || col.key === "gain" || col.key === "ychg" || col.key === "close_gain");
+                        const numCls = colorize && typeof v === "number"
+                          ? (v >= 0 ? "text-red-600" : "text-green-600") : "";
+                        let cell: ReactNode;
+                        if (col.key === "code") cell = <span className="font-mono">{v ?? "-"}</span>;
+                        else if (col.key === "name") cell = <span className="font-medium">{v ?? "-"}</span>;
+                        else if (col.key === "verdict") {
+                          const cls = v === "排除" ? "bg-red-50 text-red-600"
+                            : v === "瑕疵" ? "bg-amber-50 text-amber-700"
+                            : v === "干净" ? "bg-green-50 text-green-700" : "bg-muted text-muted-foreground";
+                          cell = <span title={row.judge_signals || ""} className={`text-xs px-1.5 py-0.5 rounded ${cls}`}>{v || "-"}</span>;
+                        }
+                        else if (col.key === "space_verdict") {
+                          const scls = v === "红" ? "bg-red-50 text-red-600"
+                            : v === "黄" ? "bg-amber-50 text-amber-700"
+                            : v === "绿" ? "bg-green-50 text-green-700" : "bg-muted text-muted-foreground";
+                          const tip = `${row.space_zs || ""}｜最近阻力${row.space_binding ?? "-"}%｜获利盘${row.space_profit ?? "-"}%｜${row.space_flags || "无压力标记"}`;
+                          cell = <span title={tip} className={`text-xs px-1.5 py-0.5 rounded ${scls}`}>{v || "-"}</span>;
+                        }
+                        else if (col.key === "um_bars") {
+                          const segs = [row.um_pre, row.um_post, row.um_tail];
+                          const has = segs.some(x => typeof x === "number");
+                          const barH = (x: number) => Math.min(18, x === 0 ? 1 : 3 + Math.log10(Math.abs(x) + 1) * 3.4);
+                          cell = !has ? <span className="text-muted-foreground/50">-</span> : (
+                            <span className="inline-flex items-end gap-0.5 align-middle" title={`前 ${row.um_pre ?? "-"} / 后 ${row.um_post ?? "-"} / 尾 ${row.um_tail ?? "-"} 手（红=买盘排队 绿=卖压）`}>
+                              {segs.map((x, k) => (
+                                <span key={k} style={{ width: 7, height: typeof x === "number" ? barH(x) : 1,
+                                  background: typeof x !== "number" ? "#ccc" : x > 0 ? "#dc2626" : x < 0 ? "#16a34a" : "#999",
+                                  borderRadius: 1 }} />
+                              ))}
+                            </span>
+                          );
+                        }
+                        else if (col.key === "judge_signals") {
+                          const sigs = String(v || "").split("、").filter(Boolean);
+                          cell = sigs.length ? (
+                            <span className="inline-block text-xs text-muted-foreground whitespace-normal max-w-[280px] align-top">
+                              {sigs.map((s, si) => (
+                                <span key={si} className="block leading-snug">· {s}</span>
+                              ))}
+                            </span>
+                          ) : <span className="text-muted-foreground">-</span>;
+                        }
+                        else if (col.key === "main_hit" || col.key === "flags") {
+                          const arr = Array.isArray(v) ? v : [];
+                          cell = <span className="text-xs text-muted-foreground">{arr.length ? arr.join("、") : "-"}</span>;
+                        } else if (col.key === "near_limit") {
+                          cell = v ? <span className="text-xs px-1.5 py-0.5 rounded bg-orange-50 text-orange-600">近一字</span> : <span className="text-muted-foreground/50">-</span>;
+                        } else if (isNum) {
+                          cell = <span>{typeof v === "number" ? (isPct ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : v.toFixed(2)) : "-"}</span>;
+                        } else {
+                          cell = <span className="text-xs">{v ?? "-"}</span>;
+                        }
+                        return (
+                          <td key={col.key} className={`px-3 py-2 ${isNum ? "text-right font-medium" : "text-left"} ${numCls}`}>
+                            {cell}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                    {tab === "sanbanfu" && !umCollapsed[row.code] && (
+                      <tr className="border-t bg-muted/20">
+                        <td colSpan={cols.length} className="px-4 py-2">
+                          <div className="flex gap-4 items-stretch">
+                            {/* 左：缩小的竞价过程图 */}
+                            <div className="shrink-0" style={{ width: 400 }}>
+                              <div className="text-xs font-medium mb-1">{row.name} · 9:15-9:25 过程图</div>
+                              <UmCurve points={umDetail[row.code] || []} />
+                            </div>
+                            {/* 右：按博主逻辑的详细文字解析 */}
+                            <div className="flex-1 min-w-0 text-xs leading-relaxed">
+                              <div className="mb-1.5 flex items-center gap-2 flex-wrap">
+                                <span className="font-medium">判定：</span>
+                                <span className={row.verdict === "排除" ? "text-red-600 font-medium"
+                                  : row.verdict === "瑕疵" ? "text-amber-700 font-medium"
+                                  : row.verdict === "干净" ? "text-green-700 font-medium" : ""}>
+                                  {row.verdict || "-"}
+                                </span>
+                                {llmAnalysis[row.code] && (
+                                  <span className="text-violet-700 font-medium">
+                                    · LLM {llmAnalysis[row.code].llm_judge || "-"}
+                                    {llmAnalysis[row.code].one_line ? `：${llmAnalysis[row.code].one_line}` : ""}
+                                  </span>
+                                )}
+                                {typeof row.real_open_pct === "number" && (
+                                  <span className="text-muted-foreground">真实开盘 {row.real_open_pct >= 0 ? "+" : ""}{row.real_open_pct.toFixed(2)}%</span>
+                                )}
+                              </div>
+                              {llmAnalysis[row.code] ? (
+                                <div className="space-y-1.5">
+                                  <p className="text-violet-800 whitespace-normal leading-relaxed">
+                                    {llmAnalysis[row.code].analysis || "-"}
+                                  </p>
+                                  {llmAnalysis[row.code].action && (
+                                    <p className="text-xs">
+                                      <span className="font-medium">LLM 操作建议：</span>{llmAnalysis[row.code].action}
+                                    </p>
+                                  )}
+                                </div>
+                              ) : (
+                              <div className="space-y-1">
+                                {(row.narration ? String(row.narration).split("\n").filter(Boolean) : []).map((seg: string, k: number) => {
+                                  const m = seg.match(/^【([^】]+)】(.*)$/);
+                                  const head = m ? m[1] : "";
+                                  const body = m ? m[2] : seg;
+                                  const headCls = head.includes("结论") ? (row.verdict === "排除" ? "text-red-600" : row.verdict === "瑕疵" ? "text-amber-700" : "text-green-700")
+                                    : head.includes("分水岭") ? "text-blue-700" : "text-foreground";
+                                  return (
+                                    <p key={k} className="text-muted-foreground">
+                                      {head && <span className={`font-medium ${headCls}`}>【{head}】</span>}
+                                      {body}
+                                    </p>
+                                  );
+                                })}
+                              </div>
+                              )}
+                              {row.space_verdict && (
+                                <div className="mt-2 pt-1.5 border-t text-xs">
+                                  <span className="font-medium">日K空间/压力：</span>
+                                  <span className={row.space_verdict === "红" ? "text-red-600 font-medium"
+                                    : row.space_verdict === "黄" ? "text-amber-700 font-medium"
+                                    : "text-green-700 font-medium"}>{row.space_verdict}</span>
+                                  <span className="text-muted-foreground ml-2">
+                                    {row.space_zs || "-"}｜最近阻力 {row.space_binding ?? "-"}%｜获利盘 {row.space_profit ?? "-"}%
+                                    {row.space_flags ? `｜${row.space_flags}` : "｜上方无明显压力"}
+                                  </span>
+                                </div>
+                              )}
+                              <div className="text-[11px] text-muted-foreground border-t pt-1.5 mt-2">
+                                图例：上区未匹配量(红绿一律向下,红买单/绿卖单) · 下区已匹配量(红绿一律向上,红买/绿卖) · 蓝线=虚拟价 · 红虚线=9:20分水岭
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+</div>
+    );
+  };  const handlePipeline = async () => {
+    setPipelining(true);
+    try {
+      const d = selectedDate || dates[0]?.date;
+      const res = await api.tools.post<any>("/auction/pipeline", d ? { date: d } : {});
+      if (res.error || res.ok === false) {
+        toast.error(res.detail || res.error || "全链路执行失败");
+        return;
+      }
+      const skipped: string[] = res.skipped || [];
+      if (skipped.length) {
+        const label: Record<string, string> = {
+          too_early: "早于09:26，竞价段未完整",
+          no_auction_after_930: "竞价快照缺失且已过09:30",
+          empty_codes: "候选池为空",
+        };
+        toast.warning(`全链路部分跳过：${skipped.map(s => label[s] || s).join("、")}`);
+      } else {
+        toast.success(`全链路完成：竞价 ${res.auction_rows} / 三板斧 ${res.sanbanfu_n} / 逐笔 ${res.tick_n} / 红绿柱 ${res.unmatched_n ?? 0}`);
+      }
+      // 刷新日期（可能出现今日），再跳到三板斧页签展示候选池；tab 变化会由 useEffect 自动重拉
+      const latest = await fetchDates(true);
+      if (latest && latest !== selectedDate && latest !== d) {
+        setSelectedDate(latest);
+      }
+      setTab("sanbanfu");
+      // 若日期与页签都未变，useEffect 不会触发，手动补一次拉取
+      if (tab === "sanbanfu" && (!latest || latest === d)) fetchStrategy("sanbanfu");
+    } catch (e: any) {
+      toast.error(`请求失败: ${e.message || e}`);
+    } finally {
+      setPipelining(false);
+    }
+  };
+
   const handleAddStock = async () => {
     if (!newCode.trim()) return;
     try {
@@ -632,6 +1029,7 @@ export function AuctionBoard() {
       else if (tab === "limitup") fetchLimitUp();
       else if (tab === "gapup") fetchGapUp();
       else if (tab === "hot100") fetchHot100();
+      else if (STRATEGY_KEYS.includes(tab as StrategyKey)) fetchStrategy(tab as StrategyKey);
     }
   }, [selectedDate, tab, analysisSource]);
 
@@ -654,7 +1052,6 @@ export function AuctionBoard() {
         )}
       </td>
       <td className="px-3 py-2 text-right font-medium">{s.vol_today.toLocaleString()}</td>
-      <td className="px-3 py-2 text-right text-muted-foreground">{s.vol_prev > 0 ? s.vol_prev.toLocaleString() : "-"}</td>
       {limitUpSubTab === "yesterday" ? (
         <td className={`px-3 py-2 text-right font-medium ${(s.realtime_chg_pct ?? 0) >= 0 ? "text-red-600" : "text-green-600"}`}>
           {s.realtime_chg_pct != null ? `${s.realtime_chg_pct >= 0 ? "+" : ""}${s.realtime_chg_pct.toFixed(2)}%` : "-"}
@@ -668,7 +1065,6 @@ export function AuctionBoard() {
         {s.vol_pct >= 999 ? "新" : `${s.vol_pct.toFixed(0)}%`}
       </td>
       <td className="px-3 py-2 text-right">{s.amt_today > 0 ? s.amt_today.toLocaleString() : "-"}</td>
-      <td className="px-3 py-2 text-right text-muted-foreground">{s.amt_prev > 0 ? s.amt_prev.toLocaleString() : "-"}</td>
       <td className={`px-3 py-2 text-right font-medium ${(s.auction_chg_today ?? 0) >= 0 ? "text-red-600" : "text-green-600"}`}>
         {s.auction_chg_today != null ? `${s.auction_chg_today >= 0 ? "+" : ""}${s.auction_chg_today.toFixed(2)}%` : "-"}
       </td>
@@ -677,7 +1073,7 @@ export function AuctionBoard() {
         if (!biz) {
           return (
             <>
-              <td colSpan={6} className="px-3 py-2 text-center text-muted-foreground">—</td>
+              <td colSpan={5} className="px-3 py-2 text-center text-muted-foreground">—</td>
             </>
           );
         }
@@ -701,18 +1097,12 @@ export function AuctionBoard() {
               <span className="text-xs text-muted-foreground">{biz.band || "-"}</span>
               <span className="block text-[10px] text-muted-foreground/70">{biz.first_seal ? `${biz.first_seal.slice(0, 2)}:${biz.first_seal.slice(2, 4)}` : ""}</span>
             </td>
-            <td className="px-3 py-2 text-center">
-              <span className={`inline-flex px-1.5 py-0.5 rounded border text-[10px] font-medium ${
-                biz.role === "龙头" ? "bg-red-600/15 text-red-600 border-red-600/30"
-                : biz.role === "跟风" ? "bg-blue-600/15 text-blue-600 border-blue-600/30"
-                : biz.role === "独立" ? "bg-purple-600/15 text-purple-600 border-purple-600/30"
-                : "bg-muted text-muted-foreground border-muted"
-              }`}>{biz.role || "—"}</span>
-            </td>
             <td className="px-3 py-2 text-right font-medium">
               {biz.vol_pct_auction != null ? (
-                <span className={biz.vol_level === "达标" ? "text-red-600" : "text-muted-foreground"}>
+                <span className={(biz.vol_level === "达标" || biz.vol_level === "强") ? "text-red-600" 
+                  : (biz.vol_level === "天量" ? "text-orange-600" : "text-muted-foreground")}>
                   {biz.vol_pct_auction.toFixed(1)}%
+                  {biz.prev_yizi && <span className="block text-[9px] text-muted-foreground/70 font-normal">占5日均量</span>}
                 </span>
               ) : "-"}
             </td>
@@ -727,7 +1117,14 @@ export function AuctionBoard() {
                 {biz.surprise != null ? ` ${biz.surprise > 0 ? "+" : ""}${biz.surprise.toFixed(1)}` : ""}
               </span>
             </td>
-            <td className="px-3 py-2 text-left text-xs text-muted-foreground">{combo.action || "-"}</td>
+            <td className="px-3 py-2 text-left text-xs text-muted-foreground min-w-[280px] max-w-[420px] whitespace-normal">
+              {combo.action ? (
+                <div className="space-y-1">
+                  <div className="font-semibold text-foreground text-[11px]">{combo.action}</div>
+                  <div className="leading-relaxed">{combo.detail || "-"}</div>
+                </div>
+              ) : "-"}
+            </td>
           </>
         );
       })()}
@@ -742,6 +1139,15 @@ export function AuctionBoard() {
           <p className="text-sm text-muted-foreground mt-1">每日竞价量能监控与对比分析</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={handlePipeline}
+            disabled={pipelining}
+            title="采集竞价 → 三板斧海选 → 候选池逐笔（替代原定时自动化，手动点击触发）"
+            className="flex items-center gap-2 px-3 py-1.5 text-sm bg-blue-600 text-white rounded-md hover:opacity-90 transition-colors disabled:opacity-50"
+          >
+            <Sparkles className={`h-4 w-4 ${pipelining ? "animate-spin" : ""}`} />
+            {pipelining ? "全链路执行中..." : "一键全链路"}
+          </button>
           <button
             onClick={handleCollect}
             disabled={collecting}
@@ -771,6 +1177,7 @@ export function AuctionBoard() {
               else if (tab === "limitup") fetchLimitUp();
               else if (tab === "gapup") fetchGapUp();
               else if (tab === "hot100") fetchHot100();
+              else if (STRATEGY_KEYS.includes(tab as StrategyKey)) fetchStrategy(tab as StrategyKey);
             }}
             disabled={loading}
             className="flex items-center gap-2 px-3 py-1.5 text-sm border rounded-md hover:bg-muted transition-colors disabled:opacity-50"
@@ -804,11 +1211,13 @@ export function AuctionBoard() {
       <div className="flex items-center gap-1 border-b">
         {[
           { key: "limitup" as const, label: "涨停竞价", icon: BarChart3 },
-          { key: "hot100" as const, label: "热度前100竞价", icon: Flame },
+          // 暂隐藏：热度前100竞价 / 竞价对比 / 预期管理（需要时取消注释即可恢复）
+          // { key: "hot100" as const, label: "热度前100竞价", icon: Flame },
           { key: "gapup" as const, label: "跳空高开", icon: ArrowUpRight },
-          { key: "compare" as const, label: "竞价对比", icon: TrendingDown },
-          { key: "expectation" as const, label: "预期管理", icon: Eye },
+          // { key: "compare" as const, label: "竞价对比", icon: TrendingDown },
+          // { key: "expectation" as const, label: "预期管理", icon: Eye },
           { key: "concept" as const, label: "竞价分析", icon: Sparkles },
+          ...STRATEGY_TABS.map(s => ({ key: s.key as StrategyKey, label: s.label, icon: TrendingUp })),
           { key: "ai" as const, label: "AI分析", icon: Bot },
         ].map(({ key, label, icon: Icon }) => (
           <button
@@ -997,7 +1406,7 @@ export function AuctionBoard() {
                 <div className="px-4 py-3 border-b bg-muted/30 flex items-center gap-2 justify-between">
                   <div className="flex items-center gap-2">
                     <Flame className="h-4 w-4 text-orange-500" />
-                    <h2 className="font-semibold">热度前100竞价（东财人气榜 × 五步法）</h2>
+                    <h2 className="font-semibold">热度前100竞价（东财人气榜 × 非涨停股预期）</h2>
                   </div>
                   <span className="text-xs text-muted-foreground">机会组在前，按判定排序；打分取最近竞价日</span>
                 </div>
@@ -1015,7 +1424,7 @@ export function AuctionBoard() {
                           <th className="px-3 py-2 text-left font-medium">名称</th>
                           <th className="px-3 py-2 text-right font-medium">竞价gap</th>
                           <th className="px-3 py-2 text-left font-medium">形态档</th>
-                          <th className="px-3 py-2 text-center font-medium">五步法判定</th>
+                          <th className="px-3 py-2 text-center font-medium">非涨停股预期判定</th>
                           <th className="px-3 py-2 text-left font-medium">预期中枢</th>
                           <th className="px-3 py-2 text-right font-medium">量能比R</th>
                           <th className="px-3 py-2 text-left font-medium">操作建议</th>
@@ -1650,6 +2059,254 @@ export function AuctionBoard() {
             </div>
           )}
         </div>
+      ) : STRATEGY_KEYS.includes(tab as StrategyKey) ? (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-lg font-semibold">{STRATEGY_TABS.find(s => s.key === tab)?.label}</h2>
+              <p className="text-xs text-muted-foreground mt-1">分析日期: {strategyData?.date || selectedDate || "-"}</p>
+              {tab === "sanbanfu" && strategyData?.judge_counts && (
+                <p className="text-xs mt-1">
+                  <span className="text-muted-foreground">竞价判定(9:15-25)：</span>
+                  <span className="text-red-600 font-medium">排除 {strategyData.judge_counts["排除"] || 0}</span>
+                  <span className="text-muted-foreground"> · </span>
+                  <span className="text-amber-700 font-medium">瑕疵 {strategyData.judge_counts["瑕疵"] || 0}</span>
+                  <span className="text-muted-foreground"> · </span>
+                  <span className="text-green-700 font-medium">干净 {strategyData.judge_counts["干净"] || 0}</span>
+                </p>
+              )}
+            </div>
+            {tab === "sanbanfu" && (
+              <button
+                onClick={runLlmAnalysis}
+                disabled={llmLoading || !selectedDate}
+                title="用 LLM 逐只分析竞价快照，生成每只票的具体判断（约30-60秒，结果缓存）"
+                className="flex items-center gap-2 px-3 py-1.5 text-sm bg-violet-600 text-white rounded-md hover:opacity-90 disabled:opacity-50"
+              >
+                <Bot className={`h-4 w-4 ${llmLoading ? "animate-spin" : ""}`} />
+                {llmLoading ? "LLM分析中..." : "LLM分析"}
+              </button>
+            )}
+            <button
+              onClick={() => fetchStrategy(tab as StrategyKey, true)}
+              disabled={strategyLoading}
+              className="flex items-center gap-2 px-3 py-1.5 text-sm border rounded-md hover:bg-muted transition-colors disabled:opacity-50"
+            >
+              <RefreshCw className={`h-4 w-4 ${strategyLoading ? "animate-spin" : ""}`} />
+              {strategyLoading ? "策略计算中..." : "重新计算"}
+            </button>
+          </div>
+
+          {strategyLoading && !strategyData ? (
+            <div className="p-12 text-center text-muted-foreground">
+              <RefreshCw className="h-6 w-6 animate-spin mx-auto mb-3" />
+              {strategyForceRunning
+                ? "正在运行策略脚本（三板斧/二进三需联网取行情，可能需数秒）…"
+                : "正在读取当日缓存…"}
+            </div>
+          ) : strategyData?.ok === false || strategyData?.error ? (
+            <div className="p-8 text-center border border-red-200 bg-red-50 rounded-lg text-red-700 text-sm">
+              {strategyData?.error || "策略执行失败"}
+            </div>
+          ) : strategyData ? (
+            <>
+              {/* 条件说明 */}
+              <div className="border rounded-lg bg-muted/30 px-4 py-3 text-xs text-muted-foreground leading-relaxed">
+                {strategyData.conditions}
+              </div>
+              {/* 策略备注（如梯队回退提示） */}
+              {strategyData.note && (
+                <div className="border border-amber-200 bg-amber-50 rounded-lg px-4 py-3 text-xs text-amber-800 leading-relaxed">
+                  {strategyData.note}
+                </div>
+              )}
+              {/* 统计卡片 */}
+              <div className="grid grid-cols-3 gap-4 text-sm">
+                {strategyData.stats.map((st, i) => (
+                  <div key={i} className="border rounded-lg bg-card p-3">
+                    <div className="text-muted-foreground text-xs">{st.label}</div>
+                    <div className={`text-lg font-bold mt-1 ${st.tone === "red" ? "text-red-600" : ""}`}>{st.value}</div>
+                  </div>
+                ))}
+              </div>
+              {/* 主线概念附加信息（一进二） */}
+              {strategyData.extra?.main_concepts && Object.keys(strategyData.extra.main_concepts).length > 0 && (
+                <div className="border rounded-lg bg-card px-4 py-3 text-xs">
+                  <span className="text-muted-foreground mr-2">主线概念（首板≥5只）：</span>
+                  {Object.entries(strategyData.extra.main_concepts).map(([c, n]) => (
+                    <span key={c} className="inline-block mr-2 mb-1 px-2 py-0.5 rounded bg-red-50 text-red-600">
+                      {c} {String(n)}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {/* 分组：候选组 vs 淘汰组（一字/竞价排除/日K红 → 淘汰） */}
+              {tab === "sanbanfu" && strategyData && strategyData.rows.length > 0 ? (() => {
+                const isElim = (r: any) => !!r.near_limit || r.verdict === "排除" || r.space_verdict === "红";
+                const good = strategyData.rows.filter((r: any) => !isElim(r));
+                const bad = strategyData.rows.filter((r: any) => isElim(r));
+                return (
+                  <div className="space-y-4">
+                    {good.length > 0 && renderStrategyTable(good, "候选组 · 形态过关", false)}
+                    {bad.length > 0 && renderStrategyTable(bad, "淘汰组 · 一字/竞价排除/面临压力", true)}
+                  </div>
+                );
+              })() : (
+              <div className="border rounded-lg bg-card overflow-hidden">
+                <div className="px-4 py-3 border-b bg-muted/30 text-sm font-medium">
+                  候选股（{strategyData.rows.length} 只）
+                  <span className="ml-2 text-xs font-normal text-muted-foreground">涨为红 / 跌为绿</span>
+                </div>
+                {strategyData.rows.length === 0 ? (
+                  <div className="p-10 text-center text-muted-foreground text-sm">当日无符合该策略条件的候选股</div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="bg-muted/50 text-xs">
+                        <tr>
+                          {strategyData.columns.map(col => (
+                            <th key={col.key} className={`px-3 py-2 font-medium ${col.num ? "text-right" : "text-left"}`}>{col.label}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {strategyData.rows.map((row, i) => (
+                          <Fragment key={`${row.code}-${i}`}>
+                          <tr onClick={() => setUmCollapsed(p => ({ ...p, [row.code]: !p[row.code] }))}
+                            className="border-t hover:bg-muted/30 transition-colors cursor-pointer">
+                            {strategyData.columns.map(col => {
+                              const v = row[col.key];
+                              const isNum = col.num;
+                              const isPct = col.label.includes("%");
+                              // 涨跌着色：涨幅类字段按正负着色
+                              const colorize = isNum && (col.key === "g" || col.key === "gain" || col.key === "ychg" || col.key === "close_gain");
+                              const numCls = colorize && typeof v === "number"
+                                ? (v >= 0 ? "text-red-600" : "text-green-600") : "";
+                              let cell: ReactNode;
+                              if (col.key === "code") cell = <span className="font-mono">{v ?? "-"}</span>;
+                              else if (col.key === "name") cell = <span className="font-medium">{v ?? "-"}</span>;
+                              else if (col.key === "verdict") {
+                                const cls = v === "排除" ? "bg-red-50 text-red-600"
+                                  : v === "瑕疵" ? "bg-amber-50 text-amber-700"
+                                  : v === "干净" ? "bg-green-50 text-green-700" : "bg-muted text-muted-foreground";
+                                cell = <span title={row.judge_signals || ""} className={`text-xs px-1.5 py-0.5 rounded ${cls}`}>{v || "-"}</span>;
+                              }
+                              else if (col.key === "space_verdict") {
+                                const scls = v === "红" ? "bg-red-50 text-red-600"
+                                  : v === "黄" ? "bg-amber-50 text-amber-700"
+                                  : v === "绿" ? "bg-green-50 text-green-700" : "bg-muted text-muted-foreground";
+                                const tip = `${row.space_zs || ""}｜最近阻力${row.space_binding ?? "-"}%｜获利盘${row.space_profit ?? "-"}%｜${row.space_flags || "无压力标记"}`;
+                                cell = <span title={tip} className={`text-xs px-1.5 py-0.5 rounded ${scls}`}>{v || "-"}</span>;
+                              }
+                              else if (col.key === "um_bars") {
+                                const segs = [row.um_pre, row.um_post, row.um_tail];
+                                const has = segs.some(x => typeof x === "number");
+                                const barH = (x: number) => Math.min(18, x === 0 ? 1 : 3 + Math.log10(Math.abs(x) + 1) * 3.4);
+                                cell = !has ? <span className="text-muted-foreground/50">-</span> : (
+                                  <span className="inline-flex items-end gap-0.5 align-middle" title={`前 ${row.um_pre ?? "-"} / 后 ${row.um_post ?? "-"} / 尾 ${row.um_tail ?? "-"} 手（红=买盘排队 绿=卖压）`}>
+                                    {segs.map((x, k) => (
+                                      <span key={k} style={{ width: 7, height: typeof x === "number" ? barH(x) : 1,
+                                        background: typeof x !== "number" ? "#ccc" : x > 0 ? "#dc2626" : x < 0 ? "#16a34a" : "#999",
+                                        borderRadius: 1 }} />
+                                    ))}
+                                  </span>
+                                );
+                              }
+                              else if (col.key === "judge_signals") {
+                                cell = <span className="text-xs text-muted-foreground" title={v || ""}>{v || "-"}</span>;
+                              }
+                              else if (col.key === "main_hit" || col.key === "flags") {
+                                const arr = Array.isArray(v) ? v : [];
+                                cell = <span className="text-xs text-muted-foreground">{arr.length ? arr.join("、") : "-"}</span>;
+                              } else if (col.key === "near_limit") {
+                                cell = v ? <span className="text-xs px-1.5 py-0.5 rounded bg-orange-50 text-orange-600">近一字</span> : <span className="text-muted-foreground/50">-</span>;
+                              } else if (isNum) {
+                                cell = <span>{typeof v === "number" ? (isPct ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : v.toFixed(2)) : "-"}</span>;
+                              } else {
+                                cell = <span className="text-xs">{v ?? "-"}</span>;
+                              }
+                              return (
+                                <td key={col.key} className={`px-3 py-2 ${isNum ? "text-right font-medium" : "text-left"} ${numCls}`}>
+                                  {cell}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                          {tab === "sanbanfu" && !umCollapsed[row.code] && (
+                            <tr className="border-t bg-muted/20">
+                              <td colSpan={strategyData.columns.length} className="px-4 py-2">
+                                <div className="flex gap-4 items-stretch">
+                                  {/* 左：缩小的竞价过程图 */}
+                                  <div className="shrink-0" style={{ width: 400 }}>
+                                    <div className="text-xs font-medium mb-1">{row.name} · 9:15-9:25 过程图</div>
+                                    <UmCurve points={umDetail[row.code] || []} />
+                                  </div>
+                                  {/* 右：按博主逻辑的详细文字解析 */}
+                                  <div className="flex-1 min-w-0 text-xs leading-relaxed">
+                                    <div className="mb-1.5 flex items-center gap-2">
+                                      <span className="font-medium">判定：</span>
+                                      <span className={row.verdict === "排除" ? "text-red-600 font-medium"
+                                        : row.verdict === "瑕疵" ? "text-amber-700 font-medium"
+                                        : row.verdict === "干净" ? "text-green-700 font-medium" : ""}>
+                                        {row.verdict || "-"}
+                                      </span>
+                                      {typeof row.real_open_pct === "number" && (
+                                        <span className="text-muted-foreground">真实开盘 {row.real_open_pct >= 0 ? "+" : ""}{row.real_open_pct.toFixed(2)}%</span>
+                                      )}
+                                    </div>
+                                    <div className="space-y-1">
+                                      {(row.narration ? String(row.narration).split("\n").filter(Boolean) : []).map((seg: string, k: number) => {
+                                        const m = seg.match(/^【([^】]+)】(.*)$/);
+                                        const head = m ? m[1] : "";
+                                        const body = m ? m[2] : seg;
+                                        const headCls = head.includes("结论") ? (row.verdict === "排除" ? "text-red-600" : row.verdict === "瑕疵" ? "text-amber-700" : "text-green-700")
+                                          : head.includes("分水岭") ? "text-blue-700" : "text-foreground";
+                                        return (
+                                          <p key={k} className="text-muted-foreground">
+                                            {head && <span className={`font-medium ${headCls}`}>【{head}】</span>}
+                                            {body}
+                                          </p>
+                                        );
+                                      })}
+                                    </div>
+                                    {row.space_verdict && (
+                                      <div className="mt-2 pt-1.5 border-t text-xs">
+                                        <span className="font-medium">日K空间/压力：</span>
+                                        <span className={row.space_verdict === "红" ? "text-red-600 font-medium"
+                                          : row.space_verdict === "黄" ? "text-amber-700 font-medium"
+                                          : "text-green-700 font-medium"}>{row.space_verdict}</span>
+                                        <span className="text-muted-foreground ml-2">
+                                          {row.space_zs || "-"}｜最近阻力 {row.space_binding ?? "-"}%｜获利盘 {row.space_profit ?? "-"}%
+                                          {row.space_flags ? `｜${row.space_flags}` : "｜上方无明显压力"}
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div className="text-[11px] text-muted-foreground border-t pt-1.5 mt-2">
+                                      图例：上区未匹配量(红绿一律向下,红买单/绿卖单) · 下区已匹配量(红绿一律向上,红买/绿卖) · 蓝线=虚拟价 · 红虚线=9:20分水岭
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                          </Fragment>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+              )}
+              <p className="text-xs text-muted-foreground">
+                说明：{tab === "firstboard" ? "首板公式为纯竞价硬条件筛池；" : ""}
+                {tab === "sanbanfu" ? "                三板斧市值/量比按腾讯行情折回 9:25；“现价%/收盘%”为事后参考，盘中会随行情变化，非筛选条件；仅静态海选非买入名单；" : ""}
+                {tab === "yijin2" ? "一进二为盘前静态筛池，竞价确认与介入需人工判断；" : ""}
+                {tab === "erjin3" ? "二进三为 T 日盘后梯队口径，红线和竞价确认需另行复核；" : ""}
+                数据源为本地行情库，结果随所选交易日变化。
+              </p>
+            </>
+          ) : null}
+        </div>
       ) : (
         /* 涨停竞价对比 */
         <div className="space-y-4">
@@ -1695,15 +2352,12 @@ export function AuctionBoard() {
                       <th className="px-3 py-2 text-left font-medium">名称</th>
                       <th className="px-3 py-2 text-left font-medium">概念</th>
                       <th className="px-3 py-2 text-right font-medium">今竞价量</th>
-                      <th className="px-3 py-2 text-right font-medium">昨竞价量</th>
                       <th className="px-3 py-2 text-right font-medium">{limitUpSubTab === "yesterday" ? "实时涨幅" : "量变化"}</th>
                       <th className="px-3 py-2 text-right font-medium">量比</th>
                       <th className="px-3 py-2 text-right font-medium">今竞价额</th>
-                      <th className="px-3 py-2 text-right font-medium">昨竞价额</th>
                       <th className="px-3 py-2 text-right font-medium">竞价涨幅</th>
                       <th className="px-3 py-2 text-center font-medium">连板</th>
                       <th className="px-3 py-2 text-center font-medium">昨封板/预期</th>
-                      <th className="px-3 py-2 text-center font-medium">身份</th>
                       <th className="px-3 py-2 text-right font-medium">竞价量能</th>
                       <th className="px-3 py-2 text-center font-medium">预期组合</th>
                       <th className="px-3 py-2 text-left font-medium">操作</th>
@@ -1733,14 +2387,14 @@ export function AuctionBoard() {
                         if (sorted.length === 0) {
                           return (
                             <tr>
-                              <td colSpan={16} className="px-3 py-8 text-center text-muted-foreground">暂无数据</td>
+                              <td colSpan={13} className="px-3 py-8 text-center text-muted-foreground">暂无数据</td>
                             </tr>
                           );
                         }
                         return sorted.map(([board, stocks]) => (
                           <Fragment key={board}>
                             <tr className="bg-muted/40">
-                              <td colSpan={16} className="px-3 py-1.5 text-xs font-bold">
+                              <td colSpan={13} className="px-3 py-1.5 text-xs font-bold">
                                 {board === 1 ? "首板" : `${board}板`}
                                 <span className="font-normal text-muted-foreground">（{stocks.length}只）</span>
                               </td>
@@ -1754,7 +2408,7 @@ export function AuctionBoard() {
                       else items = [...limitUpData.both_limitup, ...limitUpData.today_limitup];
                       return items.length > 0 ? items.map((s) => renderLimitUpRow(s)) : (
                         <tr>
-                          <td colSpan={16} className="px-3 py-8 text-center text-muted-foreground">暂无数据</td>
+                          <td colSpan={13} className="px-3 py-8 text-center text-muted-foreground">暂无数据</td>
                         </tr>
                       );
                     })()}

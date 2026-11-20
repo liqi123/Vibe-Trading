@@ -3471,6 +3471,7 @@ def get_watchlist_auction(codes: str = "") -> dict:
                 auction_price = t.get("auction_price", 0)
                 prev_close = t.get("prev_close", 0)
                 auction_amount = t.get("auction_amount", 0) or 0
+                auction_vol = t.get("today_vol", 0) or 0  # 竞价量(手)，量能比 R 新口径的分子
                 if auction_price and prev_close and prev_date:
                     from utils.config import get_date_col
                     date_col_kl, is_int_kl = get_date_col()
@@ -3510,9 +3511,25 @@ def get_watchlist_auction(codes: str = "") -> dict:
                                     # 昨日换手率 T = 昨日成交量 / 流通股本（股本由 fund_daily 换手率反推）
                                     shares = _float_shares_from_fund(db_kl, code)
                                     t_pct = v / shares * 100 if shares else None
-                                    # amount 全 NULL（TDX）→ volume×close 代理，换算万元对齐 auction_amount
-                                    prev_day_amount = amt or (v * c / 10000 if v and c else 0)
-                                    r_pct = auction_amount / prev_day_amount * 100 if prev_day_amount else None
+                                    # 量能比 R（2026-11-19 改成交量口径）：竞价量(手)×100=股 ÷ 昨日全天量(股)×100
+                                    # 纯股数比，剔除高开幅度对量能读数的放大（R额/R量 = 竞价价/昨收 = 1+gap%）
+                                    r_pct = auction_vol * 100 / v * 100 if (auction_vol and v and v > 0) else None
+                                    # 市值分档用 T-1 快照（防未来函数）；auction_amount 单位为万元，×1e4 转元
+                                    mcap_yi = _mcap_yi_from_fund(db_kl, code, prev_date)
+                                    # 位置 pos60：昨日收盘在近60日高低区间的位置（只用T-1及之前，防未来函数）
+                                    pos60 = None
+                                    # 区间取 T-1 及之前60日（与验证脚本 rows[1:61] 一致），分子=T-1收盘
+                                    k60 = db_kl.execute(
+                                        f"SELECT high, low, close FROM daily_kline WHERE code=? AND {date_col_kl}<=? "
+                                        f"ORDER BY {date_col_kl} DESC LIMIT 61",
+                                        (code, prev_date_val),
+                                    ).fetchall()
+                                    if len(k60) >= 41:
+                                        hist60 = k60[1:61]
+                                        hi60 = max(x[0] for x in hist60 if x[0])
+                                        lo60 = min(x[1] for x in hist60 if x[1])
+                                        if hi60 > lo60 and k60[0][2]:
+                                            pos60 = (k60[0][2] - lo60) / (hi60 - lo60) * 100
                                     score = auction_five_step_score(
                                         cl_pct=cl_pct,
                                         turnover_pct=t_pct,
@@ -3521,6 +3538,8 @@ def get_watchlist_auction(codes: str = "") -> dict:
                                         r_pct=r_pct,
                                         is_lianban=is_lb,
                                         yday_yin=c < o,
+                                        mcap_yi=mcap_yi,
+                                        pos60=pos60,
                                     )
                         finally:
                             db_kl.close()
@@ -5457,9 +5476,10 @@ def watchlist_stock_score(
 # ---------------------------------------------------------------------------
 
 _ZONE_NAMES = {
-    "S1": "缩量强势", "S2": "换手强势", "S3": "天量分歧(强)",
-    "S4": "缩量整理", "S5": "中性震荡", "S6": "放量震荡",
-    "S7": "缩量阴跌", "S8": "换手走弱", "S9": "天量出货",
+    # 2026-11-19 改名：旧「缩量/换手/天量」实为昨日换手率T高低，易与Step4竞价量能R混淆
+    "S1": "低换手强势", "S2": "中换手强势", "S3": "高换手分歧(强)",
+    "S4": "低换手整理", "S5": "中性震荡", "S6": "高换手震荡",
+    "S7": "低换手阴跌", "S8": "中换手走弱", "S9": "高换手出货",
 }
 
 # Step3 预期中枢表: (中枢下限, 中枢上限, 超预期线, 不及线)，单位 %
@@ -5467,9 +5487,9 @@ _ZONE_NAMES = {
 # 校准窗 2026-06-30~2026-10-15（auction 表全量，64 个竞价日，n=269534）。
 # 13 个月（2025-10~2026-10，日线开盘价代理竞价价，n=153 万）验证：主要档
 # 两时段分位差 ≤0.15pp、月度 p90 漂移 ≤0.6pp，非单一行情窗口产物。
-# S1_lb（缩量强势+连板）为双峰分布（一字开 ~10% vs 平开），分位无意义，保留手拍值。
+# S1_lb（低换手强势+连板）为双峰分布（一字开 ~10% vs 平开），分位无意义，保留手拍值。
 _EXPECT_TABLE = {
-    "S1_lb": (3.0, 5.0, 7.0, 1.0),   # S1 缩量强势且连板（手拍，双峰分布）
+    "S1_lb": (3.0, 5.0, 7.0, 1.0),   # S1 低换手强势且连板（手拍，双峰分布）
     "S1": (-0.59, 0.17, 0.73, -1.05),
     "S2": (-1.24, 0.41, 1.82, -2.30),
     "S3": (-2.81, 0.40, 2.74, -4.89),
@@ -5492,15 +5512,42 @@ def _classify_zone(cl_pct: float, t_pct: float | None) -> str:
     return "S7" if t < 5 else ("S8" if t <= 15 else "S9")
 
 
-def _r_level(r_pct: float | None) -> str:
-    """Step4: 竞价量能比 R 定性。"""
+_DEFAULT_R_THRESHOLDS = (3.0, 5.0, 8.0)  # (缩量下沿, 正常上沿, 放量上沿)
+
+# 市值分档（2026-11-20）：R 阈值按市值调整；小盘另设绝对竞价额爆量线。
+# 依据：小盘换手/竞价额天然偏高（to3 爆量红线 1.5亿·100亿，strategies/to3/confirm.py:43-44）。
+# 缺市值时回退 _DEFAULT_R_THRESHOLDS，判定与旧版一致。
+# 2026-11-20 移除小盘爆量降档：原 to3 二进三规则(竞额>1.5亿&市值<100亿→降档)移植到
+# 五步法后实证降反——425个触发样本87%在低位(pos60<20%)、当日+3.63%/胜率75.7%，
+# 高位样本仅1只；「高位派发」由位置修正层负责，爆量线已从判定中移除。
+# burst_yuan 列保留仅作向后兼容（恒不触发），第三位数值不再参与判定。
+_MCAP_R_TIERS = (
+    (100.0, (4.0, 7.0, 10.0), None, "小盘"),
+    (300.0, (3.0, 5.0, 8.0), None, "中盘"),
+    (float("inf"), (2.0, 4.0, 6.0), None, "大盘"),
+)
+
+
+def _mcap_r_policy(mcap_yi: float | None) -> tuple[tuple[float, float, float], float | None, str | None]:
+    """按总市值返回 (R 阈值, 爆量线/元, 档位名)；缺市值回退全局默认。"""
+    if mcap_yi is None:
+        return _DEFAULT_R_THRESHOLDS, None, None
+    for cap, thresholds, burst_yuan, label in _MCAP_R_TIERS:
+        if mcap_yi < cap:
+            return thresholds, burst_yuan, label
+    return _DEFAULT_R_THRESHOLDS, None, None
+
+
+def _r_level(r_pct: float | None, thresholds: tuple[float, float, float] = _DEFAULT_R_THRESHOLDS) -> str:
+    """Step4: 竞价量能比 R 定性（阈值随市值档调整）。"""
     if r_pct is None:
         return "无数据"
-    if r_pct < 3:
+    r_shrink, r_ok, r_strong = thresholds
+    if r_pct < r_shrink:
         return "缩量竞价"
-    if r_pct <= 5:
+    if r_pct <= r_ok:
         return "正常"
-    if r_pct <= 8:
+    if r_pct <= r_strong:
         return "放量"
     return "巨量"
 
@@ -5513,6 +5560,8 @@ def auction_five_step_score(
     r_pct: float | None,
     is_lianban: bool = False,
     yday_yin: bool | None = None,
+    mcap_yi: float | None = None,
+    pos60: float | None = None,
 ) -> dict:
     """竞价超预期五步法打分（Step1~Step5，Step6 联动由调用方按同板块分组补充）。
 
@@ -5520,26 +5569,30 @@ def auction_five_step_score(
     turnover_pct: 昨日换手率 T（%），None 时按中位 10% 定档并标记 turnover_assumed
     vol_ratio: 昨日量比 VR（昨日量/前5日均量）——不参与定档/判定，仅透传给前端展示
     gap_pct: 竞价 gap（竞价价 vs 昨收，%）
-    r_pct: 量能比 R = 竞价成交额/昨日成交额*100
+    r_pct: 量能比 R = 竞价成交量/昨日全天成交量*100（2026-11-19 改，纯股数比；旧口径为成交额比）
     yday_yin: 昨日是否收阴（收<开）。放量出清形态仅在收阴（放量杀跌）时标记；
         None 视为不可确认 → 不标记（保守）。
+    mcap_yi: 昨日总市值（亿），用于 R 阈值与小盘爆量线分档；None 回退全局默认（旧行为）。
+    pos60: 昨日收盘在近60日高低区间的位置（%），None 表示不做位置修正。
     """
     zone = _classify_zone(cl_pct, turnover_pct)
     key = "S1_lb" if (zone == "S1" and is_lianban) else zone
     hub_lo, hub_hi, sup, fail = _EXPECT_TABLE[key]
     sup_ge = zone in ("S7", "S8", "S9")  # 弱势档超预期线为「>=」，其余为「>」
-    r_level = _r_level(r_pct)
+    r_thresholds, _burst_yuan, mcap_tier = _mcap_r_policy(mcap_yi)
+    r_shrink, r_ok, r_strong = r_thresholds
+    r_level = _r_level(r_pct, r_thresholds)
 
     def _r_txt() -> str:
         return f"R {r_pct:.2f}%" if r_pct is not None else "R 无数据"
 
     if (gap_pct >= sup) if sup_ge else (gap_pct > sup):
         # 开盘位置 ≥ 超预期线：量能决定强弱
-        strong_thr = 9.0 if zone == "S1" else 8.0  # Step4 例外：S1 昨日基数小，抢筹线上浮
+        strong_thr = (r_strong + 1.0) if zone == "S1" else r_strong  # Step4 例外：S1 昨日基数小，抢筹线上浮
         if r_pct is not None and r_pct >= strong_thr:
             verdict, action = "强超预期", "可追，打最快板"
             rule = f"gap {gap_pct:+.2f}% ≥ 超预期线 {sup:+.1f}% 且 {_r_txt()} ≥ {strong_thr:.0f}% → 位置+量能双强"
-        elif r_pct is not None and r_pct >= 5:
+        elif r_pct is not None and r_pct >= r_ok:
             verdict, action = "超预期", "可参与，开盘后确认承接"
             rule = f"gap {gap_pct:+.2f}% ≥ 超预期线 {sup:+.1f}% 且 {_r_txt()} 放量 → 超预期且有承接"
         else:
@@ -5556,9 +5609,9 @@ def auction_five_step_score(
             rule = f"gap {gap_pct:+.2f}% 落在预期中枢 [{hub_lo:+.1f}%, {hub_hi:+.1f}%]，{_r_txt()} {r_level}"
     else:
         # 低于预期中枢（不及区）：量能 R × 昨日换手 T 交叉
-        if r_pct is not None and r_pct >= 5:
+        if r_pct is not None and r_pct >= r_ok:
             verdict, action = "出货加速", "回避 / 离场"
-            rule = f"gap {gap_pct:+.2f}% 低于中枢下沿 {hub_lo:+.1f}% 且 {_r_txt()} ≥ 5% → 放量低于中枢，出货加速"
+            rule = f"gap {gap_pct:+.2f}% 低于中枢下沿 {hub_lo:+.1f}% 且 {_r_txt()} ≥ {r_ok:.0f}% → 放量低于中枢，出货加速"
         elif gap_pct < fail:
             verdict, action = "不及预期", "回避，不追（跌破不及线）"
             rule = (f"gap {gap_pct:+.2f}% 跌破不及线 {fail:+.1f}%（中枢下沿 {hub_lo:+.1f}%）"
@@ -5576,9 +5629,9 @@ def auction_five_step_score(
             verdict, action = "放量出清待确认", "观察，不买（出清未确认）"
             rule = (f"gap {gap_pct:+.2f}% 低于中枢、{_r_txt()}（{r_level}），且昨日换手 {turnover_pct:.2f}% > 15%"
                     f" 且 CL {cl_pct:.0f} ≥ 30 且收阴 → 昨日放量杀跌形态成立，但出清后反抽未验证，仅观察")
-        elif r_pct is not None and r_pct < 3:
+        elif r_pct is not None and r_pct < r_shrink:
             verdict, action = "抛压未释放", "回避"
-            rule = (f"gap {gap_pct:+.2f}% 低于中枢、{_r_txt()} < 3% 缩量无承接，"
+            rule = (f"gap {gap_pct:+.2f}% 低于中枢、{_r_txt()} < {r_shrink:.0f}% 缩量无承接，"
                     f"昨日（换手 {turnover_pct:.2f}%、CL {cl_pct:.0f}）未构成有效杀跌出清 → 抛压未确认释放")
         elif turnover_pct > 15:
             verdict, action = "不及预期", "回避，不追（放量未出清）"
@@ -5588,8 +5641,34 @@ def auction_five_step_score(
             verdict, action = "不及预期", "回避，不追"
             rule = f"gap {gap_pct:+.2f}% 低于中枢下沿 {hub_lo:+.1f}%，{_r_txt()} 量能中性 → 不及预期"
 
+    # 小盘爆量降档已移除（2026-11-20 实证该规则在五步法场景降反，见 _MCAP_R_TIERS 注释）。
+
+    # 位置修正（2026-11-20，26.6万样本验证）：pos60 是判词的交互项，非独立好坏。
+    # 出货加速：低位当日 +0.67%/胜52.6%，高位 −0.47%/36.7% → 低位是真启动假摔，不该无脑离场。
+    # 弱超预期：低位 −0.51% 比高位 +0.04% 更危险 → 低位要更坚决走。
+    # 强超预期：高位 +1.20%/胜68.5%(n=89) 主升延续 → 提示拿住。
+    pos_note = None
+    if pos60 is not None:
+        if verdict == "出货加速" and pos60 < 20:
+            verdict, action = "低位放量·观察启动", "不急着割，看能否翻红站稳；翻红放量可留，续跌再走"
+            pos_note = f"位置 pos60={pos60:.0f}%<20%（低位）→ 放量可能是启动洗盘而非派发，从「出货加速」改判观察"
+        elif verdict == "弱超预期" and pos60 < 20:
+            action = "低位更危险，坚决回避（低位弱于高位）"
+            pos_note = f"位置 pos60={pos60:.0f}%<20%（低位）→ 弱超预期在低位杀伤更大，强化回避"
+        elif verdict == "强超预期" and pos60 > 80:
+            action = "高位主升延续，可持有盯封单"
+            pos_note = f"位置 pos60={pos60:.0f}%>80%（高位）→ 强超预期在高位为主升延续，非派发"
+        elif verdict in ("弱超预期", "出货加速") and pos60 > 80:
+            pos_note = f"位置 pos60={pos60:.0f}%>80%（高位）→ 高位派发确认，维持{verdict}"
+        elif pos60 < 20:
+            pos_note = f"位置 pos60={pos60:.0f}%<20%（低位）"
+        else:
+            pos_note = f"位置 pos60={pos60:.0f}%"
+        if pos_note:
+            rule += f"；[{pos_note}]"
+
     return {
-        "framework": "五步法",
+        "framework": "非涨停股预期",
         "cl": round(cl_pct, 1),
         "turnover": round(turnover_pct, 2) if turnover_pct is not None else None,
         "turnover_assumed": turnover_pct is None,
@@ -5605,6 +5684,12 @@ def auction_five_step_score(
         "gap": round(gap_pct, 2),
         "r": round(r_pct, 2) if r_pct is not None else None,
         "r_level": r_level,
+        "r_thresholds": list(r_thresholds),
+        "mcap": round(mcap_yi, 1) if mcap_yi is not None else None,
+        "mcap_tier": mcap_tier,
+        "burst": False,  # 小盘爆量降档已移除，保留字段兼容前端
+        "pos60": round(pos60, 1) if pos60 is not None else None,
+        "pos_note": pos_note,
         "verdict": verdict,
         "action": action,
         "rule": rule,
@@ -5635,6 +5720,31 @@ def _float_shares_from_fund(db, code: str) -> float | None:
         if not vol_row or not vol_row[0]:
             return None
         return float(vol_row[0]) / (float(t_pct) / 100.0)
+    except Exception:
+        return None
+
+
+def _mcap_yi_from_fund(db, code: str, before_date: str | None = None) -> float | None:
+    """fund_daily 总市值（亿元），取 before_date 及之前最近快照（防未来函数）。
+
+    fund_daily.mcap_yi 存的是元（与 strategies/auction_firstboard/scan.py 一致），此处 /1e8。
+    缺失返回 None → 分档逻辑回退全局默认。
+    """
+    bare = code[2:] if code.startswith(("sh", "sz", "bj")) else code
+    try:
+        if before_date:
+            row = db.execute(
+                "SELECT mcap_yi FROM fund_daily WHERE code=? AND date<=? AND mcap_yi>0 "
+                "ORDER BY date DESC LIMIT 1",
+                (bare, before_date),
+            ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT mcap_yi FROM fund_daily WHERE code=? AND mcap_yi>0 "
+                "ORDER BY date DESC LIMIT 1",
+                (bare,),
+            ).fetchone()
+        return float(row[0]) / 1e8 if row and row[0] else None
     except Exception:
         return None
 
@@ -7594,6 +7704,534 @@ def api_main_cost(code: str = "", date: str = "", window: int = 20) -> dict:
         )
     except Exception as exc:
         _log.error("api_main_cost failed: %s", exc, exc_info=True)
+        return _err(str(exc))
+
+
+# ---------------------------------------------------------------------------
+# 集合竞价看板 · 四大策略选股（首板公式 / 竞价三板斧 / 一进二 / 二进三）
+# ---------------------------------------------------------------------------
+
+# 各策略脚本的相对路径、日期参数格式、JSON 产出路径模板
+_AUCTION_STRATEGIES = {
+    "firstboard": {
+        "title": "首板公式 v1",
+        "conditions": "纯竞价口径 · 暂行最优配方：竞涨>5% ∧ 竞价价<涨停价(非一字) ∧ 竞昨比≥3% "
+                      "∧ 竞>昨高 ∧ 竞价量比≥5 ∧ 昨日涨跌±8% ∧ 近3月涨停基因≥1 ∧ 流通市值20~150亿",
+        "script": "analysis/screen_firstboard_auction.py",
+        "date_fmt": "%Y%m%d",
+        "json_tpl": "paper/firstboard_screen_{d_int}_extra_mcap20-150.json",
+        "date_key": "d_int",
+        "date_arg": "--date",                 # 命名参数
+        "extra_args": ["--extra", "--mcap"],  # 完整 8 条件配方，产出带后缀的 JSON
+    },
+    "sanbanfu": {
+        "title": "竞价三板斧",
+        "conditions": "千帆一渡四参数海选：竞涨>2% ∧ 竞价额>1500万 ∧ 流通市值30~1000亿 ∧ "
+                      "量比>5（9:25按1分钟口径）；剔ST/次新/北交。仅为9:25静态海选池，非买入名单。",
+        "script": "analysis/auction_sanbanfu.py",
+        "date_fmt": "%Y-%m-%d",
+        "json_tpl": "reports/output/竞价三板斧_{d_int}.json",
+        "date_key": "d_int",
+        "date_arg": "--date",   # 命名参数
+        "extra_args": [],
+    },
+    "yijin2": {
+        "title": "一进二（首板晋级）",
+        "conditions": "盘前静态闸：主板10cm ∧ 非ST ∧ 首板额≤5亿 ∧ 命中主线概念（同概念首板≥5只）。"
+                      "仅为筛池，竞价确认(gap/量能/图形)需人工判断。",
+        "script": "strategies/yijin2/scan.py",
+        "date_fmt": "%Y%m%d",
+        "json_tpl": "reports/output/yijin2_{d_int}.json",
+        "date_key": "d_int",
+        "date_arg": None,       # 位置参数
+        "extra_args": [],
+    },
+    "erjin3": {
+        "title": "二进三（梯队晋级）",
+        "conditions": "海氏战法：T与T-1收盘涨停、连板恰=2、主板10cm、非ST；梯队<5回避、"
+                      "二板额>10亿剔除；含首封时间/形态/股东/两融/龙虎榜多维度。",
+        "script": "strategies/to3/scan.py",
+        "date_fmt": "%Y-%m-%d",
+        "json_tpl": "reports/output/to3_{d_dash}.json",
+        "date_key": "d_dash",
+        "date_arg": None,       # 位置参数
+        "extra_args": [],
+    },
+}
+
+
+def _strategy_date(date: str, fmt: str) -> str:
+    """把 'YYYY-MM-DD' 归一为脚本需要的日期格式。"""
+    d = (date or "").strip()
+    digits = d.replace("-", "")
+    if len(digits) != 8 or not digits.isdigit():
+        return ""
+    if fmt == "%Y%m%d":
+        return digits
+    return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+
+
+# 策略结果内存缓存: "key:digits" -> {"mtime": float, "ts": float, "data": dict}
+_STRATEGY_CACHE: dict[str, dict[str, Any]] = {}
+_STRATEGY_CACHE_LOCK = threading.Lock()
+
+
+def _subprocess_kwargs() -> dict:
+    """无窗口后端下 spawn 子进程的参数：显式 DEVNULL + CREATE_NO_WINDOW。
+
+    否则子进程会继承无窗口服务的无效 stdin 句柄，Windows 直接以
+    0xC0000142 (STATUS_DLL_INIT_FAILED) 退出。
+    """
+    kw = {"stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    return kw
+
+
+def _read_strategy_result(key: str, cfg: dict, d_dash: str, json_path: Path) -> dict:
+    """读 JSON 并映射，带内存缓存（按文件 mtime）。"""
+    cache_key = f"{key}:{d_dash}"
+    try:
+        mtime = json_path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    with _STRATEGY_CACHE_LOCK:
+        cached = _STRATEGY_CACHE.get(cache_key)
+        if cached and cached.get("mtime") == mtime and mtime:
+            return cached["data"]
+    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    data = _map_strategy_result(key, cfg, d_dash, raw)
+    with _STRATEGY_CACHE_LOCK:
+        _STRATEGY_CACHE[cache_key] = {"mtime": mtime, "ts": time.time(), "data": data}
+    return data
+
+
+def _run_auction_strategy(key: str, date: str, force: bool = False) -> dict:
+    """跑单个策略脚本并读 JSON，映射为看板统一结构。force=True 时强制重算。"""
+    cfg = _AUCTION_STRATEGIES.get(key)
+    if not cfg:
+        return {"ok": False, "error": f"未知策略 {key}"}
+
+    # 缺省日期：以 auction 表最新交易日为准
+    d_arg = _strategy_date(date, cfg["date_fmt"])
+    if not d_arg:
+        db = _get_db()
+        latest = None
+        if db:
+            try:
+                latest = db.execute(
+                    "SELECT date FROM auction ORDER BY date DESC LIMIT 1").fetchone()[0]
+            except Exception:
+                pass
+            finally:
+                db.close()
+        if not latest:
+            return {"ok": False, "error": "无法确定日期（auction 表无数据），请先运行一键全链路或等待 09:25 竞价快照采集"}
+        d_arg = _strategy_date(str(latest), cfg["date_fmt"])
+
+    digits = d_arg.replace("-", "")
+    d_dash = f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+    script = _PROJECT_ROOT / cfg["script"]
+    if not script.exists():
+        return {"ok": False, "error": f"策略脚本不存在: {cfg['script']}"}
+
+    json_rel = cfg["json_tpl"].format(d_int=digits, d_dash=d_dash)
+    json_path = _PROJECT_ROOT / json_rel
+
+    # 非强制刷新：优先读已有结果（磁盘+内存缓存），避免重复跑 20s+ 的脚本
+    if not force and json_path.exists():
+        try:
+            data = _read_strategy_result(key, cfg, d_dash, json_path)
+            data["cached"] = True
+            return data
+        except Exception:
+            pass  # 读缓存失败则回退重算
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONPATH"] = str(_PROJECT_ROOT) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    # 按脚本实际参数形式组装命令：日期用命名参数(--date)或位置参数，另加策略专属参数
+    cmd = [sys.executable, "-X", "utf8", str(script)]
+    if cfg.get("date_arg"):
+        cmd += [cfg["date_arg"], d_arg]
+    else:
+        cmd.append(d_arg)
+    cmd += list(cfg.get("extra_args", []))
+
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(_PROJECT_ROOT), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180, **_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "策略脚本执行超时(180s)", "date": d_dash}
+    except Exception as exc:
+        return {"ok": False, "error": f"策略脚本执行失败: {exc}", "date": d_dash}
+
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-600:]
+        return {"ok": False, "error": f"策略脚本执行失败(exit={proc.returncode}): {tail}", "date": d_dash}
+
+    if not json_path.exists():
+        tail = (proc.stderr or proc.stdout or "")[-500:]
+        return {"ok": False, "error": f"策略未产出结果文件: {json_rel}。{tail}", "date": d_dash}
+
+    try:
+        data = _read_strategy_result(key, cfg, d_dash, json_path)
+        data["cached"] = False
+        return data
+    except Exception as exc:
+        return {"ok": False, "error": f"结果文件解析失败: {exc}", "date": d_dash}
+
+
+def _map_strategy_result(key: str, cfg: dict, d_dash: str, raw: dict) -> dict:
+    """把策略脚本原始 JSON 映射成看板统一结构。"""
+    base = {
+        "ok": True, "date": d_dash, "strategy": key,
+        "title": cfg["title"], "conditions": cfg["conditions"],
+        "stats": [], "columns": [], "rows": [], "error": "", "note": "",
+    }
+
+    if key == "firstboard":
+        rows = raw.get("rows", [])
+        base["rows"] = [{
+            "code": r.get("code", ""), "name": r.get("name", ""),
+            "g": r.get("g"), "vr": r.get("vr"), "vr_now": r.get("vr_now"),
+            "aamt": r.get("aamt"), "ychg": r.get("ychg"),
+            "limit_gene": r.get("limit_gene"), "mcap_yi": r.get("mcap_yi"),
+            "aprice": r.get("aprice"), "pclose": r.get("pclose"),
+        } for r in rows]
+        base["columns"] = [
+            {"key": "code", "label": "代码"}, {"key": "name", "label": "名称"},
+            {"key": "g", "label": "竞价%", "num": True},
+            {"key": "vr", "label": "竞昨比%", "num": True},
+            {"key": "vr_now", "label": "量比", "num": True},
+            {"key": "aamt", "label": "竞价额(万)", "num": True},
+            {"key": "ychg", "label": "昨日%", "num": True},
+            {"key": "limit_gene", "label": "涨停基因", "num": True},
+            {"key": "mcap_yi", "label": "市值(亿)", "num": True},
+        ]
+        base["stats"] = [
+            {"label": "最终候选", "value": len(rows), "tone": "red"},
+            {"label": "竞价量比闸", "value": "≥5"},
+            {"label": "市值区间", "value": "20~150亿"},
+        ]
+
+    elif key == "sanbanfu":
+        result = raw.get("result", [])
+        funnel = raw.get("funnel", {})
+        now = datetime.now()
+        close_label = "现价%" if d_dash == now.strftime("%Y-%m-%d") and now.hour < 15 else "收盘%"
+        base["rows"] = [{
+            "code": r.get("code", ""), "name": r.get("name", ""),
+            "gain": r.get("gain"), "amt": r.get("amt"),
+            "float_yi": r.get("float_yi"), "lb1": r.get("lb1"),
+            "lb5": r.get("lb5"), "lb_soft": r.get("lb_soft"), "lb_dev": r.get("lb_dev"),
+            "lby": r.get("lby"), "price": r.get("price"),
+            "close_gain": r.get("close_gain"), "near_limit": bool(r.get("near_limit")),
+        } for r in result]
+        base["columns"] = [
+            {"key": "code", "label": "代码"}, {"key": "name", "label": "名称"},
+            {"key": "gain", "label": "竞涨%", "num": True},
+            {"key": "amt", "label": "竞价额(万)", "num": True},
+            {"key": "lb_soft", "label": "软件量比", "num": True},
+            {"key": "lby", "label": "竞昨比%", "num": True},
+            {"key": "price", "label": "竞价价", "num": True},
+            {"key": "close_gain", "label": close_label, "num": True},
+            {"key": "near_limit", "label": "近一字"},
+        ]
+        base["stats"] = [
+            {"label": "最终候选", "value": len(result), "tone": "red"},
+            {"label": "漏斗 全市场→S1→S2→S3→S4",
+             "value": f"{funnel.get('universe', '-')}→{funnel.get('s1', '-')}→"
+                      f"{funnel.get('s2', '-')}→{funnel.get('s3', '-')}→{funnel.get('s4', '-')}"},
+            {"label": "竞价快照", "value": str(raw.get("snapshot", "-"))[:19]},
+        ]
+
+    elif key == "yijin2":
+        if raw.get("error"):
+            base["ok"] = False
+            base["error"] = raw["error"]
+        rows = raw.get("rows", [])
+        base["note"] = raw.get("note", "")  # 含梯队回退提示（如有）
+        base["rows"] = [{
+            "code": r.get("code", ""), "name": r.get("name", ""),
+            "amt_yi": r.get("amt_yi"), "first_seal": r.get("first_seal", ""),
+            "open_times": r.get("open_times"), "main_hit": r.get("main_hit", []),
+            "price": r.get("price"),
+        } for r in rows]
+        base["columns"] = [
+            {"key": "code", "label": "代码"}, {"key": "name", "label": "名称"},
+            {"key": "amt_yi", "label": "首板额(亿)", "num": True},
+            {"key": "first_seal", "label": "首封时间"},
+            {"key": "open_times", "label": "开板", "num": True},
+            {"key": "main_hit", "label": "主线概念"},
+        ]
+        mc = raw.get("main_concepts", {})
+        ld = raw.get("ladder_date", "")
+        ladder_fmt = f"{ld[:4]}-{ld[4:6]}-{ld[6:]}" if len(ld) == 8 else "-"
+        base["stats"] = [
+            {"label": "通过静态闸", "value": len(rows), "tone": "red"},
+            {"label": "首板梯队日", "value": ladder_fmt},
+            {"label": "主线概念", "value": f"{len(mc)} 个"},
+        ]
+        base["extra"] = {"main_concepts": mc}
+
+    elif key == "erjin3":
+        stocks = raw.get("stocks", [])
+        base["rows"] = [{
+            "code": s.get("code", ""), "name": s.get("name", ""),
+            "close": s.get("close"), "mcap_yi": s.get("mcap_yi"),
+            "reason": s.get("reason", ""), "first_shape": s.get("first_shape", ""),
+            "seal_p": s.get("seal_p", "") or s.get("seal_t", ""),
+            "amt_yi": s.get("amt_yi"), "vol_ratio": s.get("vol_ratio"),
+            "flags": s.get("flags", []),
+        } for s in stocks]
+        base["columns"] = [
+            {"key": "code", "label": "代码"}, {"key": "name", "label": "名称"},
+            {"key": "close", "label": "收盘价", "num": True},
+            {"key": "mcap_yi", "label": "市值(亿)", "num": True},
+            {"key": "reason", "label": "题材"},
+            {"key": "seal_p", "label": "首封时间"},
+            {"key": "first_shape", "label": "形态"},
+            {"key": "amt_yi", "label": "二板额(亿)", "num": True},
+            {"key": "vol_ratio", "label": "量比", "num": True},
+        ]
+        base["stats"] = [
+            {"label": "硬闸后候选", "value": len(stocks), "tone": "red"},
+            {"label": "名额推算", "value": str(raw.get("quota", "-"))},
+            {"label": "二板梯队", "value": f"{raw.get('universe_n', '-')} 只池"},
+        ]
+        base["extra"] = {"themes": raw.get("themes", []), "tier_gate": raw.get("tier_gate")}
+
+    return base
+
+
+@router.get("/auction/strategy/{key}")
+def get_auction_strategy(key: str, date: str = "", force: int = 0) -> dict:
+    """集合竞价看板 · 四大策略选股结果。
+
+    key ∈ {firstboard, sanbanfu, yijin2, erjin3}。
+    date 为 'YYYY-MM-DD'；缺省取 auction 表最新交易日。force=1 强制重算。
+    """
+    if key not in _AUCTION_STRATEGIES:
+        raise HTTPException(status_code=404, detail=f"未知策略: {key}")
+    try:
+        result = _run_auction_strategy(key, date, force=bool(force))
+        # 三板斧：若当日已有竞价逐笔判定，合并 verdict 到每行，页面直接显示"哪个不行"
+        if key == "sanbanfu" and result.get("ok") and result.get("rows"):
+            jd = _load_tick_judge(result.get("date", ""))
+            if jd:
+                vmap = {r["code"]: r for r in jd.get("rows", [])}
+                for row in result["rows"]:
+                    j = vmap.get(row.get("code"))
+                    if j:
+                        ev = j.get("evidence") or {}
+                        row["verdict"] = j.get("verdict", "")
+                        row["judge_signals"] = "、".join(j.get("signals", []))
+                        row["narration"] = j.get("narration", "")  # 按博主逻辑的分阶段详细解读
+                        row["real_open_pct"] = ev.get("real_open_pct")
+                        # 红绿柱三段（手）供前端画迷你柱：正=红买盘排队，负=绿卖压
+                        row["um_pre"] = ev.get("u_pre_avg")
+                        row["um_post"] = ev.get("u_post_avg")
+                        row["um_tail"] = ev.get("u_tail_avg")
+                        row["um_last"] = ev.get("u_last")
+                # 判定/理由列插到"名称"之后（红绿柱迷你条已取消，完整图在展开面板里）
+                cols = result.get("columns", [])
+                if cols and not any(c.get("key") == "verdict" for c in cols):
+                    idx = next((i for i, c in enumerate(cols) if c.get("key") == "name"), -1)
+                    cols[idx + 1:idx + 1] = [
+                        {"key": "verdict", "label": "竞价判定"},
+                        {"key": "judge_signals", "label": "判断理由"},
+                    ]
+                    result["judge_counts"] = jd.get("counts", {})
+            # 第二板斧：日K空间/压力位/套牢盘（红=面临压力,绿=上方有空间）
+            ks = _load_kline_space(result.get("date", ""))
+            if ks:
+                kmap = {r["code"]: r for r in ks}
+                for row in result["rows"]:
+                    k = kmap.get(row.get("code"))
+                    if k:
+                        row["space_verdict"] = k.get("verdict", "")
+                        row["space_flags"] = "、".join(k.get("flags") or [])
+                        row["space_binding"] = k.get("binding")
+                        row["space_profit"] = k.get("profit_ratio")
+                        row["space_zs"] = k.get("zs_status")
+                cols2 = result.get("columns", [])
+                if cols2 and not any(c.get("key") == "space_verdict" for c in cols2):
+                    idx2 = next((i for i, c in enumerate(cols2) if c.get("key") == "judge_signals"), -1)
+                    cols2.insert(idx2 + 1, {"key": "space_verdict", "label": "日K空间"})
+            # 综合排序：一字(near_limit,买不进)最后 → 日K空间(压力/套牢盘) → 竞价判定 → 竞涨降序
+            # 一字=实际不可操作，最高优先级往后压；空间绿(有空间)→黄→红(面临压力)；判定干净→瑕疵→排除
+            v_order = {"干净": 0, "瑕疵": 1, "排除": 2, "数据缺失": 3}
+            s_order = {"绿": 0, "黄": 1, "红": 2}
+            def _sort_key(r):
+                one_word = 1 if r.get("near_limit") else 0   # 一字往后
+                s = s_order.get(r.get("space_verdict"), 3)
+                v = v_order.get(r.get("verdict"), 3)
+                gain = r.get("gain")
+                gain = -(float(gain) if isinstance(gain, (int, float)) else 0)
+                return (one_word, s, v, gain)
+            result["rows"].sort(key=_sort_key)
+        return result
+    except Exception as exc:
+        _log.error("auction strategy %s failed: %s", key, exc, exc_info=True)
+        return _err(str(exc))
+
+
+def _load_tick_judge(date_dash: str) -> dict | None:
+    """读取竞价逐笔判定结果 JSON（analysis/auction_tick_judge.py 产出）。"""
+    if not date_dash:
+        return None
+    p = _PROJECT_ROOT / "reports" / "output" / f"竞价判定_{date_dash.replace('-', '')}.json"
+    try:
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def _load_kline_space(date_dash: str) -> list | None:
+    """读取第二板斧日K空间判定（analysis/auction_kline_space.py 产出）。"""
+    if not date_dash:
+        return None
+    p = _PROJECT_ROOT / "reports" / "output" / f"竞价三板斧_日K空间_{date_dash.replace('-', '')}.json"
+    try:
+        if p.exists():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return d.get("rows") if isinstance(d, dict) else d
+    except Exception:
+        pass
+    return None
+
+
+@router.get("/auction/tick-judge")
+def get_tick_judge(date: str = "") -> dict:
+    """竞价 9:15-9:25 逐笔判定：从候选里甄别哪个不行（含红绿柱证据）。"""
+    try:
+        jd = _load_tick_judge(date)
+        if not jd:
+            return _err("当日无竞价判定结果，请先运行 analysis/auction_tick_judge.py",
+                        date=date, rows=[], counts={})
+        return _ok(**jd)
+    except Exception as exc:
+        _log.error("tick-judge failed: %s", exc, exc_info=True)
+        return _err(str(exc))
+
+
+@router.get("/auction/tick-judge/detail")
+def get_tick_judge_detail(date: str = "", code: str = "") -> dict:
+    """单票竞价红绿柱完整曲线：返回 9:15-9:25 每条快照的价/匹配量/未匹配量。"""
+    import sqlite3 as _sq
+    if not date or not code:
+        return _err("缺少 date 或 code", points=[])
+    try:
+        from utils.config import DB_PATH as _DB
+        conn = _sq.connect(_DB)
+        rows = conn.execute(
+            'SELECT ts, price, matched, unmatched FROM auction_unmatched '
+            'WHERE date=? AND code=? ORDER BY ts', (date, code)).fetchall()
+        conn.close()
+        points = [{"ts": r[0], "price": r[1], "matched": r[2], "unmatched": r[3]}
+                  for r in rows]
+        return _ok(date=date, code=code, points=points)
+    except Exception as exc:
+        _log.error("tick-judge detail failed: %s", exc, exc_info=True)
+        return _err(str(exc), points=[])
+
+
+@router.post("/auction/pipeline")
+def run_auction_pipeline(date: str = "") -> dict:
+    """集合竞价看板 · 手动触发竞价全链路（替代原定时自动化 9:26）。
+
+    依次：① 当日竞价快照采集（已有则跳过）② 三板斧海选候选池
+    ③ 候选池个股 9:15–9:25 逐笔落库。返回 auction_rows/sanbanfu_n/tick_n/skipped。
+    三步由 data.auction_collector.run_pipeline 同步执行；幂等，可重复点击。
+    """
+    try:
+        from data.auction_collector import run_pipeline
+        d = _strategy_date(date, "%Y-%m-%d") or None  # 空串→None→脚本取当天
+        result = run_pipeline(d)
+
+        # 采集完逐笔/红绿柱后，生成「竞价判定」JSON（每只票 9:15-25 逐阶段判断描述）。
+        # 该判定文件是三板斧表格 verdict / 判断理由 / narration 的来源，
+        # 不在 run_pipeline 内，需单独跑 analysis/auction_tick_judge.py。
+        judge_date = d or datetime.now().strftime("%Y-%m-%d")
+        judge_path = _PROJECT_ROOT / "reports" / "output" / f"竞价判定_{judge_date.replace('-', '')}.json"
+        if not judge_path.exists():
+            try:
+                script = _PROJECT_ROOT / "analysis" / "auction_tick_judge.py"
+                env = os.environ.copy()
+                env["PYTHONIOENCODING"] = "utf-8"
+                env["PYTHONPATH"] = str(_PROJECT_ROOT) + (
+                    os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+                cmd = [sys.executable, "-X", "utf8", str(script), "--date", judge_date]
+                cp = subprocess.run(cmd, cwd=str(_PROJECT_ROOT), env=env,
+                                    capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=120, **_subprocess_kwargs())
+                result["judge_n"] = 1 if judge_path.exists() else 0
+                if cp.returncode != 0:
+                    _log.warning("tick judge script failed: %s", (cp.stderr or "")[-400:])
+                    result.setdefault("skipped", []).append("judge_failed")
+            except Exception as je:
+                _log.warning("tick judge gen failed: %s", je)
+                result.setdefault("skipped", []).append("judge_exception")
+        else:
+            result["judge_n"] = 1 if judge_path.exists() else 0
+        return _ok(**result)
+    except Exception as exc:
+        _log.error("auction pipeline failed: %s", exc, exc_info=True)
+        return _err(str(exc))
+
+
+@router.get("/auction/tick-judge/llm")
+def get_tick_judge_llm(date: str = "") -> dict:
+    """读三板斧候选逐只 LLM 竞价分析缓存（analysis/tgb_llm_auction_analysis.py 产出）。"""
+    try:
+        d = _strategy_date(date, "%Y-%m-%d")
+        if not d:
+            return _err("缺少日期")
+        p = _PROJECT_ROOT / "reports" / "output" / f"竞价判定LLM_{d.replace('-', '')}.json"
+        if not p.exists():
+            return _err("当日尚无 LLM 分析缓存，请点「LLM分析」生成", rows=[])
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return _ok(**data)
+    except Exception as exc:
+        _log.error("tick-judge llm read failed: %s", exc, exc_info=True)
+        return _err(str(exc))
+
+
+@router.post("/auction/tick-judge/llm/run")
+def run_tick_judge_llm(date: str = "") -> dict:
+    """触发三板斧候选逐只 LLM 竞价分析（点按钮才跑，缓存已有则跳过）。"""
+    try:
+        d = _strategy_date(date, "%Y-%m-%d") or datetime.now().strftime("%Y-%m-%d")
+        judge_p = _PROJECT_ROOT / "reports" / "output" / f"竞价判定_{d.replace('-', '')}.json"
+        if not judge_p.exists():
+            return _err("当日无竞价判定数据，请先点「重新计算」采集选池快照")
+        script = _PROJECT_ROOT / "analysis" / "tgb_llm_auction_analysis.py"
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONPATH"] = str(_PROJECT_ROOT) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        cmd = [sys.executable, "-X", "utf8", str(script), "--date", d]
+        cp = subprocess.run(cmd, cwd=str(_PROJECT_ROOT), env=env, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=300, **_subprocess_kwargs())
+        out_p = _PROJECT_ROOT / "reports" / "output" / f"竞价判定LLM_{d.replace('-', '')}.json"
+        if cp.returncode != 0 or not out_p.exists():
+            tail = (cp.stderr or cp.stdout or "").strip()[-600:]
+            return _err(f"LLM 分析失败: {tail}")
+        data = json.loads(out_p.read_text(encoding="utf-8"))
+        return _ok(**data)
+    except subprocess.TimeoutExpired:
+        return _err("LLM 分析超时(300s)")
+    except Exception as exc:
+        _log.error("tick-judge llm run failed: %s", exc, exc_info=True)
         return _err(str(exc))
 
 

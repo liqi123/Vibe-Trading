@@ -32,7 +32,7 @@ interface WatchlistItem {
   auction_vol_ratio?: number | null;
   // 候选池专用：竞价预期
   auction_expectation?: string;
-  // 打分模型（竞价超预期五步法）
+  // 打分模型（非涨停股预期，原竞价超预期五步法）
   score?: {
     framework: string;
     cl: number;
@@ -49,6 +49,12 @@ interface WatchlistItem {
     gap: number;
     r: number | null;
     r_level: string;
+    r_thresholds?: number[];
+    mcap?: number | null;
+    mcap_tier?: string | null;
+    burst?: boolean;
+    pos60?: number | null;
+    pos_note?: string | null;
     verdict: string;
     action: string;
     rule: string;
@@ -113,7 +119,7 @@ export function Watchlist() {
       <span
         className={`text-xs font-medium cursor-pointer underline decoration-dotted underline-offset-2 hover:opacity-70 ${verdictCls(item.score.verdict)}`}
         onClick={() => setScoreDetail({ code: item.code, name: item.name, score: item.score! })}
-        title={`点击查看五步法细节 · gap ${fmtSigned(item.score.gap)}% · R ${item.score.r ?? "-"}% · ${item.score.zone} ${item.score.zone_name}`}
+        title={`点击查看非涨停股预期细节 · gap ${fmtSigned(item.score.gap)}% · R ${item.score.r ?? "-"}% · ${item.score.zone} ${item.score.zone_name}`}
       >
         {item.score.verdict}
       </span>
@@ -1158,7 +1164,7 @@ export function Watchlist() {
             <div className="px-6 py-4 border-b flex items-center justify-between">
               <div>
                 <h3 className="text-lg font-semibold">{scoreDetail.name} ({scoreDetail.code})</h3>
-                <p className="text-sm text-muted-foreground">打分细节 · 五步法</p>
+                <p className="text-sm text-muted-foreground">打分细节 · 非涨停股预期</p>
               </div>
               <button onClick={() => setScoreDetail(null)} className="p-1 hover:bg-muted rounded">
                 <X className="h-5 w-5" />
@@ -1252,6 +1258,22 @@ export function Watchlist() {
                 </div>
               </div>
 
+              {/* Step 2.5：位置修正（60日区间位置，T-1 口径） */}
+              {scoreDetail.score.pos60 != null && (
+                <div className="rounded-lg border p-4">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="font-medium">位置修正 · 近60日区间位置</span>
+                    <span className="text-xs px-2 py-0.5 rounded bg-primary/10 text-primary font-mono">
+                      {scoreDetail.score.pos60.toFixed(0)}%
+                      {scoreDetail.score.pos60 < 20 ? " 低位" : scoreDetail.score.pos60 > 80 ? " 高位" : " 中位"}
+                    </span>
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {scoreDetail.score.pos_note || "位置为判词的交互项：高位放量偏派发、低位弱判词更危险"}
+                  </div>
+                </div>
+              )}
+
               {/* Step 3：预期中枢 */}
               <div className="rounded-lg border p-4">
                 <div className="font-medium mb-2">Step 3 · 预期中枢</div>
@@ -1286,11 +1308,11 @@ export function Watchlist() {
                   </span>
                 </div>
                 <div className="font-mono text-xs bg-muted/40 rounded px-3 py-2">
-                  R = 竞价成交额 / 昨日成交额 × 100%
+                  R = 竞价成交量 / 昨日全天成交量 × 100%
                 </div>
                 <div className="text-xs text-muted-foreground mt-2">
                   &lt;3% 缩量 · 3~5% 正常 · 5~8% 放量 · &gt;8% 巨量
-                  {scoreDetail.score.zone === "S1" ? "（S1 缩量强势基数小，抢筹线上浮至 9%）" : ""}
+                  {scoreDetail.score.zone === "S1" ? "（S1 低换手强势基数小，抢筹线上浮至 9%）" : ""}
                 </div>
               </div>
 

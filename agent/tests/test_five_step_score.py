@@ -147,6 +147,47 @@ class TestWeakZoneSupGe:
         assert s["verdict"] == "偏强"
 
 
+class TestMcapTier:
+    """市值分档（2026-11-20）：R 阈值随市值调整；小盘爆量降档。"""
+
+    def test_missing_mcap_keeps_legacy(self):
+        s = _score(cl_pct=80, turnover_pct=3, gap_pct=1.0, r_pct=6.0)
+        assert s["verdict"] == "超预期"
+        assert s["mcap_tier"] is None
+        assert s["r_thresholds"] == [3.0, 5.0, 8.0]
+        assert s["burst"] is False
+
+    def test_small_cap_needs_higher_r(self):
+        # 小盘 r_ok=7：R=6 只算弱超预期（默认口径会判超预期）
+        s = _score(cl_pct=80, turnover_pct=3, gap_pct=1.0, r_pct=6.0, mcap_yi=50)
+        assert s["mcap_tier"] == "小盘"
+        assert s["verdict"] == "弱超预期"
+
+    def test_small_cap_strong_line(self):
+        # 小盘 r_strong=10，S1 再上浮 1 → 11
+        s = _score(cl_pct=80, turnover_pct=3, gap_pct=1.0, r_pct=11.0, mcap_yi=50)
+        assert s["verdict"] == "强超预期"
+
+    def test_large_cap_lower_r(self):
+        # 大盘 r_ok=4：R=4 即判超预期
+        s = _score(cl_pct=80, turnover_pct=3, gap_pct=1.0, r_pct=4.0, mcap_yi=500)
+        assert s["mcap_tier"] == "大盘"
+        assert s["verdict"] == "超预期"
+
+    def test_small_cap_burst_downgrades(self):
+        s = _score(cl_pct=80, turnover_pct=3, gap_pct=1.0, r_pct=11.0,
+                   mcap_yi=50, auction_amount_yuan=2e8)
+        assert s["burst"] is True
+        assert s["verdict"] == "超预期"  # 强超预期降一档
+        assert "爆量" in s["rule"]
+
+    def test_large_cap_burst_not_downgraded(self):
+        s = _score(cl_pct=80, turnover_pct=3, gap_pct=1.0, r_pct=7.0,
+                   mcap_yi=500, auction_amount_yuan=2e8)
+        assert s["burst"] is False
+        assert s["verdict"] == "强超预期"
+
+
 class TestLianbanAndPassthrough:
     def test_s1_lb_uses_own_table(self):
         s = _score(cl_pct=80, turnover_pct=3, gap_pct=4.0, is_lianban=True)
