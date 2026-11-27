@@ -3479,19 +3479,20 @@ def get_watchlist_auction(codes: str = "") -> dict:
                     db_kl = _get_db()
                     if db_kl:
                         try:
+                            # daily_kline 的 code 带 sh/sz/bj 前缀，必须用 pref 查（裸码查不到→verdict=null）
                             kl_row = db_kl.execute(
                                 f"SELECT open, high, low, close, volume, amount FROM daily_kline WHERE code=? AND {date_col_kl}=?",
-                                (code, prev_date_val),
+                                (pref, prev_date_val),
                             ).fetchone()
                             # 昨日之前的两个交易日收盘（连板判定）
                             older_rows = db_kl.execute(
                                 f"SELECT close, volume FROM daily_kline WHERE code=? AND {date_col_kl}<? ORDER BY {date_col_kl} DESC LIMIT 2",
-                                (code, prev_date_val),
+                                (pref, prev_date_val),
                             ).fetchall()
                             # 昨日之前 5 日成交量（VR 分母）
                             vols5 = [r5[0] for r5 in db_kl.execute(
                                 f"SELECT volume FROM daily_kline WHERE code=? AND {date_col_kl}<? ORDER BY {date_col_kl} DESC LIMIT 5",
-                                (code, prev_date_val),
+                                (pref, prev_date_val),
                             ).fetchall()]
                             if kl_row and older_rows:
                                 o, h, l, c, v, amt = kl_row
@@ -3522,7 +3523,7 @@ def get_watchlist_auction(codes: str = "") -> dict:
                                     k60 = db_kl.execute(
                                         f"SELECT high, low, close FROM daily_kline WHERE code=? AND {date_col_kl}<=? "
                                         f"ORDER BY {date_col_kl} DESC LIMIT 61",
-                                        (code, prev_date_val),
+                                        (pref, prev_date_val),
                                     ).fetchall()
                                     if len(k60) >= 41:
                                         hist60 = k60[1:61]
@@ -8034,6 +8035,8 @@ def get_auction_strategy(key: str, date: str = "", force: int = 0) -> dict:
                         row["judge_signals"] = "、".join(j.get("signals", []))
                         row["narration"] = j.get("narration", "")  # 按博主逻辑的分阶段详细解读
                         row["real_open_pct"] = ev.get("real_open_pct")
+                        row["weak_to_strong"] = j.get("weak_to_strong", False)  # 弱转强维度(前日烂板+今高开>3%)
+                        row["w2s_reason"] = j.get("w2s_reason", "")
                         # 红绿柱三段（手）供前端画迷你柱：正=红买盘排队，负=绿卖压
                         row["um_pre"] = ev.get("u_pre_avg")
                         row["um_post"] = ev.get("u_post_avg")

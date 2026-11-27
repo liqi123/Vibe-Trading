@@ -760,6 +760,12 @@ export function AuctionBoard() {
                                   : row.verdict === "干净" ? "text-green-700 font-medium" : ""}>
                                   {row.verdict || "-"}
                                 </span>
+                                {row.weak_to_strong && (
+                                  <span title={row.w2s_reason || ""}
+                                    className="text-blue-700 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 font-medium text-[11px]">
+                                    弱转强
+                                  </span>
+                                )}
                                 {llmAnalysis[row.code] && (
                                   <span className="text-violet-700 font-medium">
                                     · LLM {llmAnalysis[row.code].llm_judge || "-"}
@@ -2250,6 +2256,12 @@ export function AuctionBoard() {
                                         : row.verdict === "干净" ? "text-green-700 font-medium" : ""}>
                                         {row.verdict || "-"}
                                       </span>
+                                      {row.weak_to_strong && (
+                                        <span title={row.w2s_reason || ""}
+                                          className="text-blue-700 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 font-medium text-[11px]">
+                                          弱转强
+                                        </span>
+                                      )}
                                       {typeof row.real_open_pct === "number" && (
                                         <span className="text-muted-foreground">真实开盘 {row.real_open_pct >= 0 ? "+" : ""}{row.real_open_pct.toFixed(2)}%</span>
                                       )}

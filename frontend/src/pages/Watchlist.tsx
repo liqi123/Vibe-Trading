@@ -165,79 +165,93 @@ export function Watchlist() {
     setCzscLoading(false);
   };
 
+  const fetchInFlight = useRef(false);
+
   const fetchData = async () => {
+    if (fetchInFlight.current) return;
+    fetchInFlight.current = true;
     setLoading(true);
     try {
       const data = await api.tools.get<any>("/expectations");
       const positions = data.positions || [];
-      if (positions.length > 0) {
-        const codes = positions.map((p: PositionData) => p.code).join(",");
-        const priceData = await api.tools.get<any>(`/prices?codes=${codes}`);
-        let enriched: WatchlistItem[] = positions.map((p: PositionData) => {
-          const priceInfo = priceData.prices?.[p.code]
-            || priceData.prices?.[p.code.startsWith("6") ? "sh" + p.code : "sz" + p.code]
-            || {};
-          // 从 note 中提取竞价预期
-          const note = p.note || "";
-          const expectationMatch = note.match(/\[竞价预期\]([^\n]*)/);
-          const auctionExpectation = expectationMatch ? expectationMatch[1].trim() : "";
-          const cleanNote = note.replace(/\[竞价预期\][^\n]*/g, "").trim();
-          return {
-            code: p.code,
-            name: p.name || priceInfo.name || "",
-            price: priceInfo.price || 0,
-            change_pct: priceInfo.change_pct || 0,
-            cost_price: p.cost_price || 0,
-            stop_loss: p.stop_loss ?? null,
-            take_profit: p.take_profit ?? null,
-            ma5: p.ma5,
-            ma10: p.ma10,
-            ma20: p.ma20,
-            support: p.support,
-            resistance: p.resistance,
-            note: cleanNote,
-            category: p.category || "holding",
-            auction_expectation: auctionExpectation,
-          };
-        });
-        // 观察股 + 候选池 + 持仓股：补充竞价数据 + 同花顺行业
-        const obsCodes = enriched.filter((i) => i.category === "observation" || i.category === "candidate" || i.category === "holding").map((i) => i.code);
-        if (obsCodes.length > 0) {
-          try {
-            const aData = await api.tools.get<any>(`/watchlist-auction?codes=${obsCodes.join(",")}`);
-            const a = aData.auction || {};
-            enriched = enriched.map((it: WatchlistItem) => {
-              if (it.category !== "observation" && it.category !== "candidate" && it.category !== "holding") return it;
-              const av = a[it.code] || {};
-              const auctionPrice = av.auction_price || 0;
-              const prevClose = av.prev_close || 0;
-              const todayVol = Math.round(av.today_vol || 0);
-              const prevVol = Math.round(av.prev_vol || 0);
-              const chg = auctionPrice > 0 && prevClose > 0
-                ? (auctionPrice - prevClose) / prevClose * 100
-                : 0;
-              const ratio = prevVol > 0 ? todayVol / prevVol : null;
-              return {
-                ...it,
-                auction_price: auctionPrice,
-                prev_close: prevClose,
-                today_vol: todayVol,
-                prev_vol: prevVol,
-                industry: av.industry || "",
-                concepts: av.concepts || [],
-                auction_change_pct: chg,
-                auction_vol_ratio: ratio,
-                score: av.score || null,
-              };
-            });
-          } catch (e) { /* ignore */ }
-        }
-        setItems(enriched);
-      } else {
+      if (positions.length === 0) {
         setItems([]);
+        return;
+      }
+      const codes = positions.map((p: PositionData) => p.code).join(",");
+      const priceData = await api.tools.get<any>(`/prices?codes=${codes}`);
+      let enriched: WatchlistItem[] = positions.map((p: PositionData) => {
+        const priceInfo = priceData.prices?.[p.code]
+          || priceData.prices?.[p.code.startsWith("6") ? "sh" + p.code : "sz" + p.code]
+          || {};
+        // 从 note 中提取竞价预期
+        const note = p.note || "";
+        const expectationMatch = note.match(/\[竞价预期\]([^\n]*)/);
+        const auctionExpectation = expectationMatch ? expectationMatch[1].trim() : "";
+        const cleanNote = note.replace(/\[竞价预期\][^\n]*/g, "").trim();
+        return {
+          code: p.code,
+          name: p.name || priceInfo.name || "",
+          price: priceInfo.price || 0,
+          change_pct: priceInfo.change_pct || 0,
+          cost_price: p.cost_price || 0,
+          stop_loss: p.stop_loss ?? null,
+          take_profit: p.take_profit ?? null,
+          ma5: p.ma5,
+          ma10: p.ma10,
+          ma20: p.ma20,
+          support: p.support,
+          resistance: p.resistance,
+          note: cleanNote,
+          category: p.category || "holding",
+          auction_expectation: auctionExpectation,
+        };
+      });
+      // 先渲染基础行（代码/名称/价格），避免可选的竞价补全卡住导致整表空白
+      setItems(enriched);
+      // 观察股 + 候选池 + 持仓股：补充竞价数据 + 同花顺行业（可选，失败/超时不影响基础列表）
+      const obsCodes = enriched.filter((i) => i.category === "observation" || i.category === "candidate" || i.category === "holding").map((i) => i.code);
+      if (obsCodes.length > 0) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 8000);
+          let aData: any;
+          try {
+            aData = await api.tools.get<any>(`/watchlist-auction?codes=${obsCodes.join(",")}`, ctrl.signal);
+          } finally {
+            clearTimeout(timer);
+          }
+          const a = aData.auction || {};
+          enriched = enriched.map((it: WatchlistItem) => {
+            if (it.category !== "observation" && it.category !== "candidate" && it.category !== "holding") return it;
+            const av = a[it.code] || {};
+            const auctionPrice = av.auction_price || 0;
+            const prevClose = av.prev_close || 0;
+            const todayVol = Math.round(av.today_vol || 0);
+            const prevVol = Math.round(av.prev_vol || 0);
+            const chg = auctionPrice > 0 && prevClose > 0
+              ? (auctionPrice - prevClose) / prevClose * 100
+              : 0;
+            const ratio = prevVol > 0 ? todayVol / prevVol : null;
+            return {
+              ...it,
+              auction_price: auctionPrice,
+              prev_close: prevClose,
+              today_vol: todayVol,
+              prev_vol: prevVol,
+              industry: av.industry || "",
+              concepts: av.concepts || [],
+              auction_change_pct: chg,
+              auction_vol_ratio: ratio,
+              score: av.score || null,
+            };
+          });
+          setItems(enriched);
+        } catch (e) { /* ignore：竞价补全失败/超时不影响基础列表 */ }
       }
     } catch (e) {
     } finally {
+      fetchInFlight.current = false;
       setLoading(false);
     }
   };
