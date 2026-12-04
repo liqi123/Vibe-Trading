@@ -6780,11 +6780,15 @@ def _iwencai_first_match(row: dict, *names):
 
 
 def _ladder_query(d_compact: str) -> str:
-    """连板梯队问财查询词（d_compact 'YYYYMMDD'）。"""
+    """连板梯队问财查询词（d_compact 'YYYYMMDD'）。
+
+    注意：问财 query2data 对「首次封板时间/封单额」与「成交额」同查询会返回空，
+    故主查询只取涨停原因/封板时间等，成交额/封单额由东财涨停池按代码合并补齐。
+    """
     yy, mm, dd = d_compact[:4], d_compact[4:6], d_compact[6:8]
     return (
         f"{yy}年{mm}月{dd}日 涨停的股票 剔除ST 剔除退市 股票代码 股票简称 收盘价 最新涨跌幅 连续涨停天数 "
-        "首次封板时间 封单额 炸板次数 涨停原因 成交额"
+        "首次封板时间 炸板次数 涨停原因"
     )
 
 
@@ -6853,6 +6857,27 @@ def get_market_ladder(refetch: bool = False):
             try:
                 r = query_data(q)
                 if r:
+                    # 问财历史日不返回封单额、且成交额与封板时间同查会空：用东财涨停池按代码补齐这两列
+                    try:
+                        from data.eastmoney import zt_pool_as_iwencai
+
+                        def _bare(c):
+                            return str(c or "").replace(".SZ", "").replace(".SH", "").replace(".BJ", "").strip()
+
+                        em_map = {
+                            _bare(x.get("股票代码", "")): x
+                            for x in (zt_pool_as_iwencai(d_compact) or [])
+                        }
+                        for row in r:
+                            em = em_map.get(_bare(row.get("股票代码", "")))
+                            if not em:
+                                continue
+                            if _iwencai_first_match(row, "封单额", "隔夜单额") in (None, ""):
+                                row["封单额"] = em.get("封单额")
+                            if _iwencai_first_match(row, "成交额") in (None, ""):
+                                row["成交额"] = em.get("成交额")
+                    except Exception:  # noqa: BLE001
+                        pass
                     return r, "iwencai", note
             except Exception as exc:  # noqa: BLE001
                 body = ""
@@ -8165,7 +8190,16 @@ def run_auction_pipeline(date: str = "") -> dict:
         # 不在 run_pipeline 内，需单独跑 analysis/auction_tick_judge.py。
         judge_date = d or datetime.now().strftime("%Y-%m-%d")
         judge_path = _PROJECT_ROOT / "reports" / "output" / f"竞价判定_{judge_date.replace('-', '')}.json"
-        if not judge_path.exists():
+        # 09:27 抢跑时逐笔尚未落库，判定文件会整批写成「数据缺失」并被缓存；
+        # 逐笔落地后必须重跑，否则看板一直显示数据缺失。
+        need_judge = True
+        if judge_path.exists():
+            try:
+                old = json.loads(judge_path.read_text(encoding="utf-8"))
+                need_judge = any(r.get("verdict") == "数据缺失" for r in old.get("rows", []))
+            except Exception:
+                need_judge = True
+        if need_judge:
             try:
                 script = _PROJECT_ROOT / "analysis" / "auction_tick_judge.py"
                 env = os.environ.copy()
