@@ -8242,6 +8242,27 @@ def get_tick_judge_llm(date: str = "") -> dict:
         return _err(str(exc))
 
 
+@router.get("/tech-watch/alerts")
+def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
+    """读取技术指标监控告警，供前端轮询 toast。"""
+    try:
+        p = _PAPER_DIR / "tech_watch_alerts.json"
+        data = _read_json(p)
+        alerts = data.get("alerts", []) if isinstance(data, dict) else []
+        if not isinstance(alerts, list):
+            alerts = []
+        if since_id:
+            for i, a in enumerate(alerts):
+                if str(a.get("id", "")) == since_id:
+                    alerts = alerts[i + 1:]
+                    break
+        limit = max(1, min(int(limit or 50), 200))
+        return _ok(alerts=alerts[-limit:], updated_at=(data.get("updated_at") if isinstance(data, dict) else ""))
+    except Exception as exc:
+        _log.error("tech-watch alerts failed: %s", exc, exc_info=True)
+        return _err(str(exc), alerts=[])
+
+
 @router.post("/auction/tick-judge/llm/run")
 def run_tick_judge_llm(date: str = "") -> dict:
     """触发三板斧候选逐只 LLM 竞价分析（点按钮才跑，缓存已有则跳过）。"""

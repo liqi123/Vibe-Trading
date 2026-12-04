@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { RouterProvider } from "react-router-dom";
 import { Toaster } from "sonner";
 import { ErrorBoundary } from "./components/common/ErrorBoundary";
+import { TechWatchNotifier } from "./components/common/TechWatchNotifier";
 import { installReloadProbe } from "./lib/reloadProbe";
 import { router } from "./router";
 // Self-hosted fonts (VT-006): vendor the woff2 files locally instead of the
@@ -27,6 +28,7 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ErrorBoundary>
       <RouterProvider router={router} />
+      <TechWatchNotifier />
       <Toaster position="bottom-right" richColors closeButton duration={3500} />
     </ErrorBoundary>
   </StrictMode>
