@@ -8244,13 +8244,19 @@ def get_tick_judge_llm(date: str = "") -> dict:
 
 @router.get("/tech-watch/alerts")
 def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
-    """读取技术指标监控告警，供前端轮询 toast。"""
+    """读取技术指标监控告警 + 做T事件信号，供前端轮询 toast。"""
     try:
         p = _PAPER_DIR / "tech_watch_alerts.json"
         data = _read_json(p)
         alerts = data.get("alerts", []) if isinstance(data, dict) else []
         if not isinstance(alerts, list):
             alerts = []
+        # 做T事件信号写独立文件，避免与告警进程互相覆盖；在此合并供前端统一消费
+        tp = _PAPER_DIR / "t0_signal_alerts.json"
+        td = _read_json(tp)
+        t_alerts = td.get("alerts", []) if isinstance(td, dict) else []
+        if isinstance(t_alerts, list):
+            alerts = sorted(alerts + t_alerts, key=lambda a: str(a.get("ts", "")))
         if since_id:
             for i, a in enumerate(alerts):
                 if str(a.get("id", "")) == since_id:

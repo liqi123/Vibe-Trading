@@ -97,6 +97,31 @@ interface WeeklyJudge {
   disclaimer?: string;
 }
 
+interface ConsensusVote {
+  name: string;
+  side: number;
+  note: string;
+}
+
+interface ConsensusPanel {
+  votes: ConsensusVote[];
+  bull: number;
+  bear: number;
+  neutral: number;
+  total: number;
+  stance: string;
+  desc: string;
+  disclaimer: string;
+}
+
+interface MainCost {
+  vwap: number | null;
+  obv: number | null;
+  peak: number | null;
+  large_order: number | null;
+  price_vs_vwap_pct?: number | null;
+}
+
 interface TechItem {
   code: string;
   name: string;
@@ -107,6 +132,20 @@ interface TechItem {
   multi_macd?: MultiMacdPanel | null;
   t0?: T0Judge | null;
   weekly?: WeeklyJudge | null;
+  RSI?: number | null;
+  KDJ_K?: number | null;
+  KDJ_D?: number | null;
+  KDJ_J?: number | null;
+  ADX?: number | null;
+  ATR?: number | null;
+  VOL_RATIO?: number | null;
+  VOL_RATIO_5D?: number | null;
+  TURNOVER?: number | null;
+  resonance?: { score: number; label: string; daily?: number; weekly?: number; multi?: number } | null;
+  consensus?: ConsensusPanel | null;
+  HIGH52_POS?: number | null;
+  MARKET_REGIME?: number | null;
+  MAIN_COST?: MainCost | null;
   price: number;
   pct: number | null;
   MA5: number | null;
@@ -129,6 +168,15 @@ interface TechPayload {
   available: boolean;
   error?: string;
   items: TechItem[];
+}
+
+interface TechAlert {
+  id?: string;
+  ts?: string;
+  level?: string;
+  msg?: string;
+  code?: string;
+  side?: number;
 }
 
 const DEFAULT_CODES = ["sz300136", "sz002585"];
@@ -200,6 +248,7 @@ export function TechMonitor() {
   const [now, setNow] = useState("");
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
+  const [alerts, setAlerts] = useState<TechAlert[]>([]);
   const codes = useMemo(() => codeList.join(","), [codeList]);
 
   const persist = (next: string[]) => {
@@ -276,6 +325,19 @@ export function TechMonitor() {
     const timer = setInterval(load, 15000);
     return () => clearInterval(timer);
   }, [load]);
+
+  useEffect(() => {
+    let dead = false;
+    const pull = async () => {
+      try {
+        const r = await api.tools.get<{ alerts?: TechAlert[] }>("/tech-watch/alerts?limit=20");
+        if (!dead) setAlerts(Array.isArray(r.alerts) ? r.alerts.slice(-20).reverse() : []);
+      } catch { /* 告警接口失败不影响指标刷新 */ }
+    };
+    pull();
+    const t = setInterval(pull, 20000);
+    return () => { dead = true; clearInterval(t); };
+  }, []);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-6">
@@ -363,6 +425,29 @@ export function TechMonitor() {
         </div>
       )}
 
+      {alerts.length > 0 && (
+        <section className="rounded-lg border p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold">最近告警</span>
+            <span className="text-[10px] text-muted-foreground">20 秒刷新 · 共 {alerts.length} 条</span>
+          </div>
+          <div className="space-y-1">
+            {alerts.slice(0, 8).map((a, i) => (
+              <div key={a.id || i} className="flex items-start justify-between gap-2 text-[11px]">
+                <span className="flex items-start gap-1.5">
+                  <span className={cn("mt-0.5 font-mono font-bold",
+                    a.level === "high" ? "text-red-500" : a.level === "low" ? "text-sky-500" : "text-amber-500")}>
+                    {a.level === "high" ? "!" : a.level === "low" ? "·" : "~"}
+                  </span>
+                  <span>{a.msg}</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{a.ts?.slice(11, 19)}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <div className="grid gap-4 md:grid-cols-2">
         {(data?.items || []).map((it) => (
           <section key={it.code} className="rounded-lg border p-4">
@@ -385,6 +470,49 @@ export function TechMonitor() {
 
             {it.available && (
               <>
+                {it.consensus && (
+                  <div className="mb-3 rounded-md border p-2.5" title={it.consensus.disclaimer}>
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">六面共识</span>
+                      <span className={cn("rounded border px-2 py-0.5 text-xs font-bold",
+                        it.consensus.stance === "偏多" ? "text-red-500" :
+                        it.consensus.stance === "偏空" ? "text-green-600" : "text-muted-foreground")}>
+                        {it.consensus.stance}
+                      </span>
+                    </div>
+                    <div className="mb-1.5 text-[11px] text-muted-foreground">
+                      多 {it.consensus.bull} · 空 {it.consensus.bear} · 中 {it.consensus.neutral}（共 {it.consensus.total} 面）— {it.consensus.desc}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {it.consensus.votes.map((v, i) => (
+                        <span key={i} className={cn("rounded border px-1.5 py-0.5 text-[10px]",
+                          v.side > 0 ? "text-red-500" : v.side < 0 ? "text-green-600" : "text-muted-foreground")}>
+                          {v.name} {v.side > 0 ? "+" : v.side < 0 ? "−" : "·"}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {it.resonance && (
+                    <span className={cn("rounded border px-1.5 py-0.5 font-bold", sideBadge(it.resonance.score))}>
+                      {it.resonance.label}
+                    </span>
+                  )}
+                  {it.RSI != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">RSI {fmt(it.RSI, 1)}</span>}
+                  {it.KDJ_J != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">KDJ J {fmt(it.KDJ_J, 1)}</span>}
+                  {it.ADX != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">ADX {fmt(it.ADX, 1)}</span>}
+                  {it.ATR != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">ATR {fmt(it.ATR, 2)}</span>}
+                  {it.VOL_RATIO != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">量比 {fmt(it.VOL_RATIO, 1)}</span>}
+                  {it.VOL_RATIO_5D != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">5日量比 {fmt(it.VOL_RATIO_5D, 2)}</span>}
+                  {it.TURNOVER != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">换手 {fmt(it.TURNOVER, 1)}%</span>}
+                  {it.HIGH52_POS != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">52周位 {fmt(it.HIGH52_POS, 0)}%</span>}
+                  {it.MARKET_REGIME === 1 && <span className="rounded border px-1.5 py-0.5 text-red-500">多头排列</span>}
+                  {it.MARKET_REGIME === -1 && <span className="rounded border px-1.5 py-0.5 text-green-600">空头排列</span>}
+                  {it.MAIN_COST?.price_vs_vwap_pct != null && (
+                    <span className="rounded border px-1.5 py-0.5 text-muted-foreground">距VWAP成本 {it.MAIN_COST.price_vs_vwap_pct > 0 ? "+" : ""}{fmt(it.MAIN_COST.price_vs_vwap_pct, 1)}%</span>
+                  )}
+                </div>
                 {/* 方向意见 + 信号清单（复用项目现成 signal_* 函数） */}
                 {it.signals && (
                   <div className="mb-4 rounded-md border p-3">
