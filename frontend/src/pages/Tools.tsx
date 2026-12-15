@@ -122,6 +122,13 @@ const TOOLS = [
     color: "text-emerald-500",
   },
   {
+    to: "/tech-monitor",
+    icon: Activity,
+    title: "技术指标监控",
+    desc: "自选票 MA5/20/60、BOLL 三轨、日线+30/60分钟 MACD 实时状态，15 秒刷新只读展示",
+    color: "text-amber-500",
+  },
+  {
     to: "/stock-deep-dive",
     icon: LineChart,
     title: "个股深挖",
@@ -160,7 +167,7 @@ const TOOLS = [
     to: "/intraday-analysis",
     icon: Activity,
     title: "分时买点判定",
-    desc: "分时VWAP+回踩质量+底部稳定+二波上攻，五规则实时判可不可以买",
+    desc: "分时VWAP+回踩质量+底部稳定+二波上攻+多周期MACD共振，六规则实时判可不可以买",
     color: "text-emerald-500",
   },
   {

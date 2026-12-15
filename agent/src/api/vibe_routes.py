@@ -24,6 +24,7 @@
   GET  /tools/vibe/stats/today-emotion     今日情绪完整页（天梯/断层/封板质量/溢价/周期）
   GET  /tools/vibe/stats/movers            盯盘异动（3 分钟 ±1.5% / 封板开板，codes 缺省=自选池）
   GET  /tools/vibe/stats/ladder-live       昨日涨停梯队 + 今日晋级/炸板状态（盯盘页）
+  GET  /tools/vibe/stats/tech-monitor      MA/BOLL/MACD 只读指标快照（指标监控页）
   GET  /tools/vibe/stats/stock-overview    个股深挖·概览（行情/财务摘要/估值分位/基本面）
   GET  /tools/vibe/stats/pool              自选池（三类分组+报价+已了结历史+XIRR）
   GET  /tools/vibe/stats/news              个股新闻（问财，codes 缺省=自选池）
@@ -784,6 +785,24 @@ def stats_backtests_status(task_id: str):
         except (OSError, json.JSONDecodeError):
             pass
     return resp
+
+
+@router.get("/stats/tech-monitor")
+def stats_tech_monitor(codes: str = "sz300136,sz002585", intraday: str = ""):
+    """技术指标只读快照：MA/BOLL/MACD 当前值与位置，供前端指标监控页轮询。
+
+    复用 analysis.tech_monitor.snapshot，不触发告警、不写状态文件、不发企微。
+    codes 逗号分隔；intraday 逗号分隔分钟周期（如 m30,m60）。
+    """
+    code_list = [c.strip() for c in codes.split(",") if c.strip()]
+    periods = [p.strip() for p in intraday.split(",") if p.strip()]
+    try:
+        from analysis.tech_monitor import snapshot
+
+        items = snapshot(code_list, intraday_periods=periods)
+        return {"available": True, "items": items}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 
 
 def register_vibe_routes(app):

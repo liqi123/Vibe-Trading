@@ -162,7 +162,7 @@ export function IntradayAnalysis() {
           判定
         </button>
         <span className="text-xs text-muted-foreground">
-          五规则：站上分时均价线 · 回踩不破线 · 回踩缩量 · 底部稳定 · 二波上攻
+          六规则：站上分时均价线 · 回踩不破线 · 回踩缩量 · 底部稳定 · 二波上攻 · 多周期MACD共振
         </span>
       </form>
 
@@ -304,7 +304,7 @@ export function IntradayAnalysis() {
 
       {!judge && !loading && !error && (
         <div className="border rounded-lg p-12 text-center text-muted-foreground">
-          <p className="text-sm">输入股票代码或名称，按分时五规则判定现在可不可以买</p>
+          <p className="text-sm">输入股票代码或名称，按分时六规则判定现在可不可以买</p>
           <p className="mt-1 text-xs">
             规则：① 现价站上分时均价线 ② 回踩不破线（破后收回=弱） ③ 回踩缩量 ④ 低点后5根未新低且距低点≥1% ⑤ 逼近/突破日内前高
           </p>

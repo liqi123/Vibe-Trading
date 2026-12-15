@@ -73,6 +73,9 @@ const CandidatePool = lazy(() =>
 const IntradayWatch = lazy(() =>
   import("@/pages/tools/IntradayWatch").then((m) => ({ default: m.IntradayWatch })),
 );
+const TechMonitor = lazy(() =>
+  import("@/pages/tools/TechMonitor").then((m) => ({ default: m.TechMonitor })),
+);
 const StockDeepDive = lazy(() =>
   import("@/pages/tools/StockDeepDive").then((m) => ({ default: m.StockDeepDive })),
 );
@@ -163,6 +166,7 @@ export const router = createBrowserRouter([
       { path: "/backtest-workbench", element: wrap(BacktestWorkbench) },
       { path: "/candidate-pool", element: wrap(CandidatePool) },
       { path: "/intraday-watch", element: wrap(IntradayWatch) },
+      { path: "/tech-monitor", element: wrap(TechMonitor) },
       { path: "/stock-deep-dive", element: wrap(StockDeepDive) },
       { path: "/sentiment-index", element: wrap(SentimentIndex) },
       { path: "/scheduled-tasks", element: wrap(ScheduledTasks) },
