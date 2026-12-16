@@ -8242,10 +8242,57 @@ def get_tick_judge_llm(date: str = "") -> dict:
         return _err(str(exc))
 
 
+@router.get("/tech-watch/pool")
+def get_tech_watch_pool() -> dict:
+    """读取技术指标监控池（服务端权威源）。
+
+    来源 file = paper/tech_monitor_pool.json（页面加/删股票写入）；
+    来源 holdings = 该文件不存在，回退前端持仓表 category=holding。
+    """
+    try:
+        from analysis.tech_pool import holding_codes, load_pool, resolve_pool
+        codes, source = resolve_pool()
+        return _ok(codes=codes, source=source, holdings=holding_codes(),
+                   file_exists=(_PAPER_DIR / "tech_monitor_pool.json").exists())
+    except Exception as exc:
+        _log.error("tech-watch pool read failed: %s", exc, exc_info=True)
+        return _err(str(exc), codes=[])
+
+
+@router.post("/tech-watch/pool")
+def set_tech_watch_pool(data: dict) -> dict:
+    """写入技术指标监控池（页面加/删股票时调用），写后即成为权威源。"""
+    try:
+        from analysis.tech_pool import save_pool
+        raw = data.get("codes")
+        if not isinstance(raw, list):
+            return _err("codes 必须是数组", codes=[])
+        codes = save_pool(raw)
+        return _ok(codes=codes, source="file")
+    except Exception as exc:
+        _log.error("tech-watch pool write failed: %s", exc, exc_info=True)
+        return _err(str(exc), codes=[])
+
+
+def _alert_code(a: dict) -> str:
+    """取告警所属代码：优先 code 字段，缺失时从 key 前缀还原。"""
+    c = str(a.get("code") or "").strip()
+    if c:
+        return c
+    key = str(a.get("key") or "")
+    return key.split("|")[0] if key else ""
+
+
 @router.get("/tech-watch/alerts")
 def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
-    """读取技术指标监控告警 + 做T事件信号，供前端轮询 toast。"""
+    """读取技术指标监控告警 + 做T事件信号，供前端轮询 toast。
+
+    只下发监控池内的个股：池外个股（历史遗留的模拟盘脏数据等）不再提示。
+    """
     try:
+        from analysis.tech_pool import resolve_pool
+        pool, src = resolve_pool()
+        allowed = set(pool)
         p = _PAPER_DIR / "tech_watch_alerts.json"
         data = _read_json(p)
         alerts = data.get("alerts", []) if isinstance(data, dict) else []
@@ -8257,13 +8304,102 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
         t_alerts = td.get("alerts", []) if isinstance(td, dict) else []
         if isinstance(t_alerts, list):
             alerts = sorted(alerts + t_alerts, key=lambda a: str(a.get("ts", "")))
+        # 池非�?-> 只留池内；池文件存在但被清空(source=file) -> 一条都不下�?
+        if allowed or src == "file":
+            alerts = [a for a in alerts if _alert_code(a) in allowed]
+        # 盘中止盈止损信号（intraday_watch.py）合并进告警流，保证前端可见
+        iw_p = _PAPER_DIR / "intraday_watch_alerts.json"
+        iw = _read_json(iw_p)
+        iw_alerts = iw.get("alerts", []) if isinstance(iw, dict) else []
+        if isinstance(iw_alerts, list):
+            norm_iw = []
+            for a in iw_alerts:
+                if not isinstance(a, dict):
+                    continue
+                lvl = str(a.get("level", ""))
+                level = "high" if lvl in ("止损", "止盈") else "mid"
+                ts = str(a.get("time") or a.get("ts") or "")
+                name = str(a.get("name") or "")
+                code = str(a.get("code") or "")
+                raw_msg = str(a.get("msg") or f"{lvl} {a.get('grade','')}")
+                prefix = f"{name}({code}) " if (name or code) else ""
+                msg = raw_msg if (name and name in raw_msg) or (code and code in raw_msg) else (prefix + raw_msg)
+                norm_iw.append({
+                    "id": str(a.get("id") or f"iw|{a.get('code','')}|{a.get('tier','')}|{ts}"),
+                    "ts": ts,
+                    "key": f"{a.get('code','')}|{a.get('tier','')}|{ts[:10]}",
+                    "level": level,
+                    "msg": msg,
+                    "code": str(a.get("code") or ""),
+                    "side": -1 if lvl == "止损" else (1 if lvl == "止盈" else 0),
+                    "price": a.get("price"),
+                    "name": a.get("name"),
+                    "grade": a.get("grade"),
+                    "tier": a.get("tier"),
+                })
+            if allowed or src == "file":
+                norm_iw = [a for a in norm_iw if _alert_code(a) in allowed]
+            alerts = sorted(alerts + norm_iw, key=lambda x: str(x.get("ts", "")))
+        # 分时卖点告警（analysis/sell_watch.py）独立文件，合并进告警流供前端统一消费
+        sw_p = _PAPER_DIR / "sell_watch_alerts.json"
+        sw = _read_json(sw_p)
+        sw_alerts = sw.get("alerts", []) if isinstance(sw, dict) else []
+        if isinstance(sw_alerts, list):
+            norm_sw = []
+            for a in sw_alerts:
+                if not isinstance(a, dict):
+                    continue
+                lvl = str(a.get("level", ""))
+                level = "high" if lvl == "confirm" else "mid"
+                ts = str(a.get("ts", ""))
+                code = str(a.get("code", ""))
+                name = str(a.get("name", ""))
+                signal = str(a.get("signal", ""))
+                label = str(a.get("label") or signal)
+                detail = str(a.get("detail", ""))
+                action = str(a.get("action", ""))
+                msg = f"{name}({code}) 【卖出·{label}】{action}：{detail}"
+                # 与技术告警同口径：池外个股不下发（sell_watch 本身以池为源，这里做兜底）
+                if allowed and code not in allowed:
+                    continue
+                norm_sw.append({
+                    "id": str(a.get("id") or f"sw|{code}|{signal}|{ts}"),
+                    "ts": ts,
+                    "key": f"{code}|sell|{signal}|{ts[:10]}",
+                    "level": level,
+                    "msg": msg,
+                    "code": code,
+                    "side": -1,          # 卖出向，偏空
+                    "price": a.get("price"),
+                    "name": name,
+                    "signal": signal,
+                    "label": label,
+                    "action": action,
+                    "detail": detail,
+                })
+            alerts = sorted(alerts + norm_sw, key=lambda x: str(x.get("ts", "")))
         if since_id:
             for i, a in enumerate(alerts):
                 if str(a.get("id", "")) == since_id:
                     alerts = alerts[i + 1:]
                     break
         limit = max(1, min(int(limit or 50), 200))
-        return _ok(alerts=alerts[-limit:], updated_at=(data.get("updated_at") if isinstance(data, dict) else ""))
+        # 保留今日盘中止盈止损/分时卖点信号可见：若被窗口挤出则补入，再整体按时间排序
+        today = datetime.now().strftime("%Y-%m-%d")
+        keep_ids = {
+            str(a.get("id")) for a in alerts
+            if str(a.get("ts", "")).startswith(today) and (
+                str(a.get("id", "")).startswith(("iw|", "sw|"))
+                or a.get("tier")
+                or "|sell|" in str(a.get("key", ""))
+            )
+        }
+        tail = alerts[-limit:]
+        tail_ids = {str(a.get("id")) for a in tail}
+        missing = [a for a in alerts if str(a.get("id")) in keep_ids and str(a.get("id")) not in tail_ids]
+        merged = sorted(tail + missing, key=lambda x: str(x.get("ts", "")))
+        return _ok(alerts=merged[-max(limit, len(missing) + 8):], updated_at=(data.get("updated_at") if isinstance(data, dict) else ""),
+                   pool=pool)
     except Exception as exc:
         _log.error("tech-watch alerts failed: %s", exc, exc_info=True)
         return _err(str(exc), alerts=[])

@@ -25,6 +25,7 @@
   GET  /tools/vibe/stats/movers            盯盘异动（3 分钟 ±1.5% / 封板开板，codes 缺省=自选池）
   GET  /tools/vibe/stats/ladder-live       昨日涨停梯队 + 今日晋级/炸板状态（盯盘页）
   GET  /tools/vibe/stats/tech-monitor      MA/BOLL/MACD 只读指标快照（指标监控页）
+  GET  /tools/vibe/stats/entry-a-alerts    Entry A 卖出告警（监控池自选持仓实时判定）
   GET  /tools/vibe/stats/stock-overview    个股深挖·概览（行情/财务摘要/估值分位/基本面）
   GET  /tools/vibe/stats/pool              自选池（三类分组+报价+已了结历史+XIRR）
   GET  /tools/vibe/stats/news              个股新闻（问财，codes 缺省=自选池）
@@ -801,6 +802,117 @@ def stats_tech_monitor(codes: str = "sz300136,sz002585", intraday: str = ""):
 
         items = snapshot(code_list, intraday_periods=periods)
         return {"available": True, "items": items}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+
+_ENTRY_A_SECTORS = {
+    "sz000158": "华为链",
+    "sh600839": "华为链",
+    "sh603667": "机器人",
+    "sz300136": "商业航天",
+    "sz002585": "MLCC",
+}
+
+
+def _entry_a_prev_low(code: str) -> float:
+    """Entry A 证伪低点：上一交易日最低价（建仓结构低点口径）。"""
+    from data.tencent_quotes import add_prefix
+    from utils.config import get_date_col
+    from utils.db import connect_db
+
+    dc, _ = get_date_col()
+    conn = connect_db()
+    try:
+        rows = conn.execute(
+            f"SELECT {dc} AS d, low FROM daily_kline WHERE code = ? ORDER BY {dc} DESC LIMIT 2",
+            (add_prefix(code),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return float(rows[1][1]) if len(rows) >= 2 and rows[1][1] else 0.0
+
+
+@router.get("/stats/entry-a-alerts")
+def stats_entry_a_alerts(codes: str = "") -> dict:
+    """Entry A 卖出告警：监控池中属于自选持仓的个股实时判定（只读，不写状态文件）。
+
+    成本价取自选持仓 cost_price；证伪低点取上一交易日最低价；题材用内置映射。
+    """
+    from data.tencent_quotes import add_prefix, fetch_detail
+    from strategies.entry_a.exit_monitor import SIGNAL_LABELS, check_one, market_emotion, seal_info, today_bars
+
+    code_list = [c.strip() for c in codes.split(",") if c.strip()]
+    try:
+        state = json.loads((_PAPER_DIR / "expectation_state.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        state = {}
+    holdings = {
+        p.get("code", ""): p
+        for p in state.get("positions", [])
+        if p.get("category") == "holding" and p.get("code")
+    }
+    targets = [c for c in code_list if c in holdings] if code_list else list(holdings)
+    if not targets:
+        return {"available": True, "items": [], "note": "监控池中无自选持仓股"}
+
+    try:
+        quotes = fetch_detail([add_prefix(c) for c in targets])
+        mood = market_emotion()
+        seals = seal_info([c[-6:] for c in targets])
+        # intraday_watch 分时提醒（带触发时间），给前端展示时间线
+        watch_events_by_code: dict[str, list[dict]] = {}
+        try:
+            iw = json.loads((_PAPER_DIR / "intraday_watch_alerts.json").read_text(encoding="utf-8"))
+            today = datetime.now().strftime("%Y-%m-%d")
+            for a in (iw.get("alerts") or []):
+                if not isinstance(a, dict):
+                    continue
+                ts = str(a.get("time") or a.get("ts") or "")
+                if not ts.startswith(today):
+                    continue
+                c = str(a.get("code") or "")
+                if not c:
+                    continue
+                watch_events_by_code.setdefault(c, []).append({
+                    "time": ts,
+                    "level": str(a.get("level") or ""),
+                    "grade": str(a.get("grade") or ""),
+                    "tier": str(a.get("tier") or ""),
+                    "msg": str(a.get("msg") or ""),
+                    "price": a.get("price"),
+                })
+            for c in watch_events_by_code:
+                watch_events_by_code[c] = sorted(watch_events_by_code[c], key=lambda x: x["time"])
+        except Exception:  # noqa: BLE001
+            watch_events_by_code = {}
+
+        items = []
+        for code in targets:
+            q = quotes.get(add_prefix(code)) or {}
+            h = holdings[code]
+            buy = float(h.get("cost_price") or 0)
+            if buy <= 0:
+                continue
+            entry_low = _entry_a_prev_low(code)
+            sector = _ENTRY_A_SECTORS.get(code, "")
+            pos = {"code": code, "name": h.get("name") or q.get("name", ""),
+                   "buy_price": buy, "entry_low": entry_low, "sector": sector}
+            ctx: dict = {}
+            alerts = check_one(pos, q, today_bars(code), mood, seals, ctx_out=ctx)
+            for a in alerts:
+                a["label"] = SIGNAL_LABELS.get(a["signal"], a["signal"])
+            price = float(q.get("price") or 0)
+            items.append({
+                "code": code, "name": pos["name"], "price": price,
+                "cost_price": buy, "entry_low": entry_low, "sector": sector,
+                "pnl": round((price / buy - 1) * 100, 2) if price else 0,
+                "adaptive": ctx,
+                "alerts": alerts,
+                "events": watch_events_by_code.get(code, []),
+            })
+        return {"available": True, "items": items,
+                "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 

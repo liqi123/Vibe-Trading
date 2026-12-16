@@ -177,6 +177,56 @@ interface TechAlert {
   msg?: string;
   code?: string;
   side?: number;
+  name?: string;
+  signal?: string;
+  action?: string;
+  label?: string;
+  price?: number;
+}
+
+interface EntryAAlert {
+  level: "confirm" | "watch";
+  signal: string;
+  label: string;
+  action: string;
+  detail: string;
+  price: number;
+  pnl: number;
+}
+
+interface EntryAAdaptive {
+  strength?: string;
+  strength_why?: string;
+  gap_pct?: number;
+  stop_pct?: number;
+  stop_px?: number;
+  target_px?: number;
+  gap_note?: string;
+  trail_start?: number;
+  trail_pullback?: number;
+  time_exit?: string;
+}
+
+interface EntryAEvent {
+  time: string;
+  level: string;
+  grade: string;
+  tier: string;
+  msg: string;
+  price?: number;
+}
+
+interface EntryAItem {
+  code: string;
+  name: string;
+  price: number;
+  cost_price: number;
+  entry_low: number;
+  sector: string;
+  pnl: number;
+  adaptive?: EntryAAdaptive | null;
+  alerts: EntryAAlert[];
+  events?: EntryAEvent[];
 }
 
 const DEFAULT_CODES = ["sz300136", "sz002585"];
@@ -249,12 +299,59 @@ export function TechMonitor() {
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
   const [alerts, setAlerts] = useState<TechAlert[]>([]);
+  const [entryItems, setEntryItems] = useState<EntryAItem[]>([]);
+  const [entryAsOf, setEntryAsOf] = useState("");
   const codes = useMemo(() => codeList.join(","), [codeList]);
 
+  // 分时卖点信号（analysis/sell_watch.py）：按 code 归集，供每只票的卡片直接展示
+  const sellByCode = useMemo(() => {
+    const m = new Map<string, TechAlert[]>();
+    for (const a of alerts) {
+      if (!a?.code || a.side !== -1) continue;
+      if (!String(a.msg || "").includes("【卖出")) continue;
+      const list = m.get(a.code) || [];
+      list.push(a);
+      m.set(a.code, list);
+    }
+    return m;
+  }, [alerts]);
+
+  // 监控池以服务端为权威源（paper/tech_monitor_pool.json）：Python 告警进程读同一份，
+  // 避免「页面盯 A、后台盯 B」两套口径（天壕能源等池外个股曾被误报）。
   const persist = (next: string[]) => {
     setCodeList(next);
     try { localStorage.setItem(CODES_STORAGE_KEY, JSON.stringify(next)); } catch { /* 忽略存储失败 */ }
+    api.tools.post<{ codes?: string[] }>("/tech-watch/pool", { codes: next })
+      .catch(() => { /* 服务端不可用时保留本地状态 */ });
   };
+
+  // 首次挂载：从服务端拉权威池；服务端尚无池文件时用本地/默认池落盘一次
+  useEffect(() => {
+    let dead = false;
+    (async () => {
+      try {
+        const r = await api.tools.get<{ codes?: string[]; source?: string }>("/tech-watch/pool");
+        if (dead) return;
+        const serverCodes = Array.isArray(r.codes) ? r.codes : [];
+        if (r.source === "file") {
+          // 服务端已有权威池 → 页面跟随服务端
+          if (serverCodes.length > 0) {
+            const norm = serverCodes.map((c) => normalizeCode(c)).filter((c): c is string => !!c);
+            setCodeList(norm);
+            try { localStorage.setItem(CODES_STORAGE_KEY, JSON.stringify(norm)); } catch { /* ignore */ }
+          }
+        } else {
+          // 服务端无池文件（回退持仓表口径）→ 以当前页面池为准并落盘，建立唯一权威源
+          api.tools.post<{ codes?: string[] }>("/tech-watch/pool", { codes: codeList })
+            .catch(() => { /* ignore */ });
+        }
+      } catch { /* 接口不可用时沿用本地池 */ }
+    })();
+    return () => { dead = true; };
+    // 仅首次挂载执行一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const addCodes = (rawCodes?: string[]) => {
     // 传入已解析的代码（来自中文联想点选），否则从输入框解析
     const parsed = rawCodes
@@ -338,6 +435,25 @@ export function TechMonitor() {
     const t = setInterval(pull, 20000);
     return () => { dead = true; clearInterval(t); };
   }, []);
+
+  // Entry A 卖出信号：对监控池中的自选持仓实时判定
+  useEffect(() => {
+    let dead = false;
+    const pull = async () => {
+      try {
+        const r = await api.tools.get<{ available: boolean; items?: EntryAItem[]; as_of?: string }>(
+          `/vibe/stats/entry-a-alerts?codes=${encodeURIComponent(codes)}`,
+        );
+        if (!dead && r.available) {
+          setEntryItems(Array.isArray(r.items) ? r.items : []);
+          setEntryAsOf((r.as_of || "").slice(11, 19));
+        }
+      } catch { /* 告警接口失败不影响指标刷新 */ }
+    };
+    pull();
+    const t = setInterval(pull, 15000);
+    return () => { dead = true; clearInterval(t); };
+  }, [codes]);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-6">
@@ -425,6 +541,93 @@ export function TechMonitor() {
         </div>
       )}
 
+      {entryItems.length > 0 && (
+        <section className="rounded-lg border p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold">Entry A 卖出信号</span>
+            <span className="text-[10px] text-muted-foreground">15 秒刷新 · {entryAsOf || "--:--:--"}</span>
+          </div>
+          <div className="space-y-2">
+            {entryItems.map((it) => (
+              <div key={it.code} className="rounded border p-2">
+                <div className="flex items-baseline justify-between text-xs">
+                  <span className="font-medium">
+                    {it.name} <span className="font-mono text-[10px] text-muted-foreground">{it.code}</span>
+                  </span>
+                  <span className={cn("font-mono font-bold", pctCls(it.pnl))}>
+                    {it.pnl >= 0 ? "+" : ""}{it.pnl.toFixed(2)}%
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {it.alerts.length === 0 ? (
+                    <span className="text-[11px] text-muted-foreground">无信号 · 继续持有</span>
+                  ) : it.alerts.map((a, i) => (
+                    <span
+                      key={i}
+                      title={`${a.signal} · ${a.detail}`}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[10px]",
+                        a.level === "confirm"
+                          ? "bg-red-500/15 text-red-500"
+                          : "bg-amber-500/15 text-amber-500",
+                      )}
+                    >
+                      {a.level === "confirm" ? "!" : "~"} {a.label}
+                    </span>
+                  ))}
+                </div>
+                <div className="mt-1 text-[10px] text-muted-foreground">
+                  成本 {it.cost_price.toFixed(2)} · 证伪低点 {it.entry_low.toFixed(2)} · 题材 {it.sector || "-"}
+                </div>
+                {it.adaptive && (
+                  <div className="mt-1 rounded bg-muted/30 px-1.5 py-1 text-[10px]">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span title={it.adaptive.strength_why}>
+                        昨强 <span className={cn("font-medium",
+                          it.adaptive.strength === "strong" ? "text-red-500" :
+                          it.adaptive.strength === "weak" ? "text-green-600" : "text-muted-foreground")}>
+                          {it.adaptive.strength === "strong" ? "强" : it.adaptive.strength === "weak" ? "弱" : "中"}
+                        </span>
+                      </span>
+                      <span>自适应止损 <span className="font-mono">{fmt(it.adaptive.stop_px, 2)}</span>
+                        <span className="text-muted-foreground"> ({it.adaptive.stop_pct}%)</span></span>
+                      <span>止盈目标 <span className="font-mono">{fmt(it.adaptive.target_px, 2)}</span></span>
+                      {it.adaptive.gap_pct != null && Math.abs(it.adaptive.gap_pct) >= 2 && (
+                        <span className={cn(it.adaptive.gap_pct < 0 ? "text-green-600" : "text-red-500")}>
+                          开盘{it.adaptive.gap_pct > 0 ? "+" : ""}{it.adaptive.gap_pct.toFixed(1)}%{it.adaptive.gap_note ? `·${it.adaptive.gap_note}` : ""}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-muted-foreground">
+                      移动止盈：浮盈+{it.adaptive.trail_start}%启动 / 自高点回撤{it.adaptive.trail_pullback}%清仓 · 尾盘{it.adaptive.time_exit}无条件走
+                    </div>
+                  </div>
+                )}
+                {it.alerts.some((a) => a.level === "confirm") && (
+                  <div className="mt-1 text-[11px] font-medium text-red-500">硬确认：立即取关</div>
+                )}
+                {it.events && it.events.length > 0 && (
+                  <div className="mt-2 border-t pt-1.5">
+                    <div className="mb-1 text-[10px] font-medium text-muted-foreground">分时提醒（当日）</div>
+                    <div className="space-y-1">
+                      {it.events.map((e, i) => (
+                        <div key={i} className="flex items-start justify-between gap-2 text-[10px]">
+                          <span className={cn("leading-4",
+                            e.level === "止损" ? "text-red-500" : e.level === "止盈" ? "text-amber-500" : "text-foreground/80")}>
+                            <span className="font-mono mr-1">{e.time?.slice(11, 19) || e.time}</span>
+                            <span className="font-medium">[{e.level}{e.grade ? `·${e.grade}` : ""}]</span> {e.msg}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {alerts.length > 0 && (
         <section className="rounded-lg border p-3">
           <div className="mb-2 flex items-center justify-between">
@@ -432,18 +635,26 @@ export function TechMonitor() {
             <span className="text-[10px] text-muted-foreground">20 秒刷新 · 共 {alerts.length} 条</span>
           </div>
           <div className="space-y-1">
-            {alerts.slice(0, 8).map((a, i) => (
-              <div key={a.id || i} className="flex items-start justify-between gap-2 text-[11px]">
-                <span className="flex items-start gap-1.5">
-                  <span className={cn("mt-0.5 font-mono font-bold",
-                    a.level === "high" ? "text-red-500" : a.level === "low" ? "text-sky-500" : "text-amber-500")}>
-                    {a.level === "high" ? "!" : a.level === "low" ? "·" : "~"}
+            {alerts.slice(0, 8).map((a, i) => {
+              const isSell = a.side === -1 && String(a.msg || "").includes("【卖出");
+              return (
+                <div key={a.id || i} className="flex items-start justify-between gap-2 text-[11px]">
+                  <span className="flex items-start gap-1.5">
+                    <span className={cn("mt-0.5 font-mono font-bold",
+                      a.level === "high" ? "text-red-500" : a.level === "low" ? "text-sky-500" : "text-amber-500")}>
+                      {a.level === "high" ? "!" : a.level === "low" ? "·" : "~"}
+                    </span>
+                    {isSell && (
+                      <span className="mt-0.5 shrink-0 rounded bg-red-500/15 px-1 text-[9px] font-bold text-red-500">
+                        卖出
+                      </span>
+                    )}
+                    <span>{a.msg}</span>
                   </span>
-                  <span>{a.msg}</span>
-                </span>
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{a.ts?.slice(11, 19)}</span>
-              </div>
-            ))}
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{a.ts?.slice(11, 19)}</span>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
@@ -615,6 +826,47 @@ export function TechMonitor() {
                     </div>
                   </div>
                 )}
+
+                {/* 分时卖点信号（analysis/sell_watch.py 承接判据）：与上面的买入判定互为对照 */}
+                {(() => {
+                  const sigs = sellByCode.get(it.code) || [];
+                  if (sigs.length === 0) return null;
+                  const hard = sigs.filter((s) => s.level === "high");
+                  return (
+                    <div className={cn("mb-4 rounded-md border p-3",
+                      hard.length > 0 ? "border-red-500/40 bg-red-500/5" : "border-amber-500/30 bg-amber-500/5")}>
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold">分时卖点信号（该不该卖）</span>
+                        <span className={cn("rounded border px-2 py-0.5 text-xs font-bold",
+                          hard.length > 0 ? "border-red-500/40 bg-red-500/10 text-red-500"
+                                          : "border-amber-500/40 bg-amber-500/10 text-amber-500")}>
+                          {hard.length > 0 ? "承接失效·可离场" : "盯盘预警"}
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {sigs.map((s, i) => (
+                          <div key={s.id || i} className="flex items-start justify-between gap-2 text-[11px]">
+                            <span className="flex items-start gap-1.5">
+                              <span className={cn("mt-0.5 font-mono font-bold",
+                                s.level === "high" ? "text-red-500" : "text-amber-500")}>
+                                {s.level === "high" ? "!" : "~"}
+                              </span>
+                              <span className="text-foreground/90">
+                                <span className="font-medium">{s.label || s.signal}</span>
+                                {s.action ? <span className="text-muted-foreground"> · {s.action}</span> : null}
+                              </span>
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{s.ts?.slice(11, 19)}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="mt-2 border-t pt-2 text-[10px] leading-snug text-muted-foreground">
+                        承接判据（均价线破位/全天压均价线/阴跌不止/冲高回落/尾盘走弱/拉升缩量）：
+                        硬确认=承接已失效可执行离场；盯盘预警=收复即撤销。仅提醒，不自动下单。
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* 分时能否做T：不T红线 + 分时回踩/高抛信号（非买入判定，均线准入硬闸已移除） */}
                 {it.t0 && (
