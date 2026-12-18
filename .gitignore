@@ -96,3 +96,4 @@ wiki/alpha-library/content/
 *.err
 agent/tdx_data.db
 frontend/dist_bak_*/
+frontend/dist.bak_*/
