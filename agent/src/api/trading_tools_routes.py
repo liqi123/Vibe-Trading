@@ -9443,6 +9443,31 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
     def _fetch_intraday():
         return _wb_fetch_intraday_series(list(watch_codes))
 
+    # ---- 6.7 东财官方盘口异动（全市场，短线精灵级 22 类标签）----
+    # movers 只扫自选池；这里补全「池子外」的票炸了也能看见。
+    def _fetch_changes():
+        from data.em_changes import fetch_changes
+        raw = fetch_changes()
+        # 全天约 8000 条，全量下发会让 payload 膨胀到 MB 级。
+        # 按类型限额（每类取最新 N 条）+ 保留全局最近 M 条，保证
+        # 「每类都有代表性样本」的同时控制体积。
+        limit_per_kind = 90
+        events = raw.get("events") or []
+        per_kind: dict = {}
+        for e in events:
+            per_kind.setdefault(e.get("kind"), []).append(e)
+        trimmed: list = []
+        for kind, rows in per_kind.items():
+            trimmed.extend(rows[:limit_per_kind])
+        # 全局最近的事件（跨类型按时间倒序）
+        trimmed.sort(key=lambda e: (e.get("time_raw") or "", e.get("code") or ""), reverse=True)
+        trimmed = trimmed[:600]
+        raw["events"] = trimmed
+        raw["n_returned"] = len(trimmed)
+        raw["n_total"] = len(events)
+        raw["limit_per_kind"] = limit_per_kind
+        return raw
+
     # ---- 7. 攻击方向 / 梯队 / 情绪 / 指数 ----
     def _fetch_attack():
         from data.attack_direction import fetch_attack_direction
@@ -9472,6 +9497,7 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
         "emotion": _wb_section(_fetch_emotion),
         "ladder": _wb_section(_fetch_ladder),
         "movers": _wb_section(_fetch_movers),
+        "changes": _wb_section(_fetch_changes),
         "attack": _wb_section(_fetch_attack),
         "alerts": _wb_section(_fetch_alerts),
         "indicators": _wb_section(_fetch_indicators),

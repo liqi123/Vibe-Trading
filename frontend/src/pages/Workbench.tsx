@@ -12,6 +12,7 @@ import {
   Gauge,
   Layers,
   Loader2,
+  Radar,
   RefreshCw,
   Target,
   Wallet,
@@ -146,6 +147,42 @@ interface MoversData {
   minutes?: number;
   n_codes?: number;
   movers?: Mover[];
+  note?: string;
+}
+
+interface ChangeEvent {
+  code: string;
+  symbol: string;
+  name: string;
+  /** 异动标签名（东财官方 22 类） */
+  kind: string;
+  type_code: number;
+  /** HH:MM:SS */
+  time: string;
+  time_raw: string;
+  /** up=红 / down=绿 / flat=中性 */
+  tone: "up" | "down" | "flat" | string;
+  /** 涨跌幅（已转百分数） */
+  pct?: number;
+  price?: number;
+  info: Record<string, number | string>;
+  info_raw: string;
+}
+
+interface ChangesData {
+  available?: boolean;
+  as_of?: string;
+  /** 数据所属交易日 */
+  date?: string;
+  /** 是否为当日盘中数据 */
+  is_today?: boolean;
+  /** 各标签命中条数 */
+  kinds?: Record<string, number>;
+  events?: ChangeEvent[];
+  failed?: string[];
+  n_total?: number;
+  n_returned?: number;
+  limit_per_kind?: number;
   note?: string;
 }
 
@@ -286,6 +323,7 @@ interface WorkbenchPayload {
   emotion: { ok: boolean; data: EmotionData | null; error?: string };
   ladder: { ok: boolean; data: LadderData | null; error?: string };
   movers: { ok: boolean; data: MoversData | null; error?: string };
+  changes: { ok: boolean; data: ChangesData | null; error?: string };
   attack: { ok: boolean; data: AttackData | null; error?: string };
   alerts: {
     ok: boolean;
@@ -444,6 +482,217 @@ function Panel({
       </header>
       <div className={cn("flex-1 min-h-0", bodyClass)}>{children}</div>
     </section>
+  );
+}
+
+/** 东财官方盘口异动标签 → 分组（与后端 KIND_GROUPS 对齐）。 */
+const CHANGE_GROUPS: { group: string; kinds: string[] }[] = [
+  { group: "价格异动", kinds: ["火箭发射", "快速反弹", "高台跳水", "加速下跌"] },
+  { group: "大单成交", kinds: ["大笔买入", "大笔卖出"] },
+  { group: "挂单异动", kinds: ["有大买盘", "有大卖盘"] },
+  { group: "涨跌停", kinds: ["封涨停板", "打开涨停板", "封跌停板", "打开跌停板"] },
+  { group: "竞价异动", kinds: ["竞价上涨", "竞价下跌"] },
+  { group: "形态缺口", kinds: ["高开5日线", "低开5日线", "向上缺口", "向下缺口"] },
+  { group: "位置高低", kinds: ["60日新高", "60日新低", "60日大幅上涨", "60日大幅下跌"] },
+];
+
+/** 标签 → 展示顺序（按热度从高到低）。 */
+const CHANGE_KIND_ORDER = [
+  "大笔买入", "大笔卖出", "有大买盘", "有大卖盘",
+  "火箭发射", "快速反弹", "高台跳水", "加速下跌",
+  "封涨停板", "打开涨停板", "封跌停板", "打开跌停板",
+  "竞价上涨", "竞价下跌",
+  "向上缺口", "向下缺口", "高开5日线", "低开5日线",
+  "60日新高", "60日新低", "60日大幅上涨", "60日大幅下跌",
+];
+
+/** 异动信息字段的展示格式：把原始 info 转成「数量 5301万股 / 成交额 1518万」。 */
+function fmtChangeInfo(e: ChangeEvent): string {
+  const i = e.info || {};
+  const parts: string[] = [];
+  const num = (v: unknown): number => (typeof v === "number" ? v : NaN);
+  // 成交量 / 挂单量（股 → 万股）
+  for (const key of ["成交量", "挂单量", "封单量"]) {
+    const v = num(i[key]);
+    if (!Number.isNaN(v)) {
+      parts.push(`${(v / 1e4).toFixed(0)}万股`);
+      break;
+    }
+  }
+  // 成交额 / 挂单额（元 → 万元）
+  for (const key of ["成交额", "挂单额"]) {
+    const v = num(i[key]);
+    if (!Number.isNaN(v)) {
+      parts.push(`${(v / 1e4).toFixed(0)}万`);
+      break;
+    }
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * 全市场盘口异动面板（东财官方 22 类标签）。
+ * 与「盘中异动」（自选池急拉急跌）互补——这里覆盖池子外的全市场。
+ */
+function ChangesPanel({
+  data,
+  ok,
+  error,
+  isLive,
+}: {
+  data?: ChangesData | null;
+  ok?: boolean;
+  error?: string;
+  isLive?: boolean;
+}) {
+  const [activeKind, setActiveKind] = useState<string>("全部");
+  const kinds = data?.kinds || {};
+  const events = data?.events || [];
+
+  // 标签按钮：只显示有命中的标签，按热度排序
+  const activeKinds = CHANGE_KIND_ORDER.filter((k) => (kinds[k] || 0) > 0);
+  const shown = activeKind === "全部" ? events : events.filter((e) => e.kind === activeKind);
+
+  return (
+    <Panel
+      title="全市场盘口异动"
+      icon={Radar}
+      hint={`东财官方 22 类标签 · ${data?.date ?? ""}`}
+      className="xl:col-span-12"
+      action={
+        <>
+          <Badge tone={isLive ? "accent" : "muted"}>{isLive ? "盘中实时" : "收盘定稿"}</Badge>
+          <Badge tone="warn">全市场 {(data?.n_total ?? 0).toLocaleString()} 条</Badge>
+        </>
+      }
+    >
+      {ok === false ? (
+        <div className="p-4">
+          <Degraded error={error} />
+        </div>
+      ) : !events.length ? (
+        <div className="p-6 text-center">
+          <div className="text-[12px] font-semibold text-muted-foreground">暂无盘口异动</div>
+          <div className="mt-1 text-[10.5px] text-muted-foreground/70">
+            {data?.note || "非交易时段或数据源暂未返回"}
+          </div>
+        </div>
+      ) : (
+        <div>
+          {/* 标签筛选条 */}
+          <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-2 border-b bg-muted/20">
+            <button
+              type="button"
+              onClick={() => setActiveKind("全部")}
+              title="全部已加载异动"
+              className={cn(
+                "text-[10.5px] font-semibold px-2 py-0.5 rounded-full border transition-colors",
+                activeKind === "全部"
+                  ? "bg-primary text-primary-foreground border-primary"
+                  : "bg-card text-muted-foreground border-border hover:bg-muted",
+              )}
+            >
+              全部 {events.length}
+            </button>
+            {activeKinds.map((k) => {
+              const loaded = events.filter((e) => e.kind === k).length;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setActiveKind(k)}
+                  title={
+                    loaded < (kinds[k] || 0)
+                      ? `全市场 ${kinds[k]} 条，已加载最近 ${loaded} 条`
+                      : `${kinds[k]} 条`
+                  }
+                  className={cn(
+                    "text-[10.5px] font-semibold px-2 py-0.5 rounded-full border transition-colors tabular-nums",
+                    activeKind === k
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-card text-muted-foreground border-border hover:bg-muted",
+                  )}
+                >
+                  {k} {kinds[k]}
+                  {loaded < (kinds[k] || 0) && (
+                    <span className="ml-1 opacity-60">·{loaded}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 分组统计条 */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 px-3.5 py-2 border-b bg-muted/10">
+            {CHANGE_GROUPS.map((g) => {
+              const hit = g.kinds.filter((k) => (kinds[k] || 0) > 0);
+              const sum = hit.reduce((a, k) => a + (kinds[k] || 0), 0);
+              return (
+                <div key={g.group} className="rounded border border-border bg-card px-2 py-1.5 min-w-0">
+                  <div className="text-[9.5px] text-muted-foreground truncate">{g.group}</div>
+                  <div className="text-[12px] font-semibold tabular-nums">{sum}</div>
+                  <div className="text-[9px] text-muted-foreground/70 truncate">
+                    {hit.length ? hit.join(" ") : "—"}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 事件流 */}
+          <div className="flex items-center gap-2 px-3.5 py-1.5 border-b bg-muted/10">
+            <span className="text-[10.5px] font-semibold">
+              {activeKind === "全部" ? "全部异动" : activeKind}
+            </span>
+            <span className="text-[10px] text-muted-foreground tabular-nums">
+              显示 {Math.min(shown.length, 120)} / 已加载 {shown.length}
+              {activeKind !== "全部" && ` · 全市场 ${kinds[activeKind] ?? 0}`}
+            </span>
+            <span className="ml-auto text-[9.5px] text-muted-foreground/70 truncate">
+              {data?.date} · {data?.is_today ? "当日盘中" : "收盘定稿"}
+            </span>
+          </div>
+          <div className="max-h-[320px] overflow-y-auto">
+            {shown.slice(0, 120).map((e, i) => {
+              const detail = fmtChangeInfo(e);
+              return (
+                <div
+                  key={`${e.symbol}-${e.kind}-${e.time_raw}-${i}`}
+                  className="flex items-center gap-2.5 px-3.5 py-[7px] border-b last:border-b-0 hover:bg-muted/30"
+                >
+                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums w-[52px] shrink-0">
+                    {e.time?.slice(0, 5)}
+                  </span>
+                  {e.tone === "up" ? (
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-red-500" />
+                  ) : e.tone === "down" ? (
+                    <ArrowDownRight className="h-3.5 w-3.5 shrink-0 text-green-600" />
+                  ) : (
+                    <Activity className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="text-[12px] font-semibold truncate max-w-[86px]">{e.name}</span>
+                  <span className="font-mono text-[9.5px] text-muted-foreground shrink-0">{e.code}</span>
+                  <Badge tone={e.tone === "up" ? "danger" : e.tone === "down" ? "accent" : "muted"}>
+                    {e.kind}
+                  </Badge>
+                  {detail && (
+                    <span className="text-[10px] text-muted-foreground/80 truncate hidden md:inline">
+                      {detail}
+                    </span>
+                  )}
+                  <span className="ml-auto font-mono text-[12px] font-semibold tabular-nums shrink-0">
+                    {fmtNum(e.price)}
+                  </span>
+                  <span className={cn("font-mono text-[12px] font-semibold tabular-nums shrink-0", pctCls(e.pct))}>
+                    {fmtPct(e.pct)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </Panel>
   );
 }
 
@@ -667,6 +916,7 @@ export function Workbench() {
   const emotion = data?.emotion?.data;
   const ladder = data?.ladder?.data;
   const movers = data?.movers?.data;
+  const changes = data?.changes?.data;
   const attack = data?.attack?.data;
   const alerts = data?.alerts?.data?.alerts ?? [];
   const alertStats = data?.alerts?.data?.stats;
@@ -1016,6 +1266,11 @@ export function Workbench() {
         <Chip label="技术信号" value={alertStats?.total ?? 0} tone="text-amber-600" />
         <Chip label="高危" value={summary.totHigh} tone="text-red-500" />
         <Chip label="盘中异动" value={movers?.movers?.length ?? 0} />
+        <Chip
+          label="盘口异动"
+          value={changes?.n_total ?? 0}
+          tone="text-red-600"
+        />
       </div>
 
       {/* ================= ④ ★ 我的持仓（竖排卡片，可折叠 + 分时图） ================= */}
@@ -1696,6 +1951,14 @@ export function Workbench() {
           </table>
         )}
       </Panel>
+
+      {/* ================= ⑦.5 全市场盘口异动（东财官方 22 类标签） ================= */}
+      <ChangesPanel
+        data={changes}
+        ok={data?.changes?.ok}
+        error={data?.changes?.error}
+        isLive={isLive}
+      />
 
       {/* ================= ⑧ 盘中异动 + 实时成交额榜 ================= */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
