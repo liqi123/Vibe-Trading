@@ -125,7 +125,7 @@ const TOOLS = [
     to: "/tech-monitor",
     icon: Activity,
     title: "技术指标监控",
-    desc: "自选票 MA5/20/60、BOLL 三轨、日线+30/60分钟 MACD 实时状态，15 秒刷新只读展示",
+    desc: "自选股分时买入/卖点/做T信号、日线与周线指标、多周期 MACD 和告警；15 秒刷新，只读参考",
     color: "text-amber-500",
   },
   {

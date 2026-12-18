@@ -164,6 +164,10 @@ from src.api.scheduled_routes import (  # noqa: E402
     _start_scheduled_research_executor,
     _stop_scheduled_research_executor,
 )
+from src.api.tech_alert_scheduler import (  # noqa: E402
+    start_tech_alert_scheduler,
+    stop_tech_alert_scheduler,
+)
 
 
 @app.on_event("startup")
@@ -173,6 +177,9 @@ async def _run_startup_preflight() -> None:
 
     run_preflight(console)
     _start_scheduled_research_executor()
+    # Backend-integrated technical alerts (opt-in via VIBE_TECH_ALERT_AUTOSTART=1).
+    # Produces the alert files the frontend TechMonitor polls; see module docstring.
+    start_tech_alert_scheduler()
     from src.config.accessor import get_env_config
 
     if get_env_config().agent_tuning.vibe_trading_channels_auto_start:
@@ -184,6 +191,7 @@ async def _stop_scheduled_research_on_shutdown() -> None:
     """Stop the scheduled research executor on server shutdown."""
     await _stop_channel_runtime()
     await _stop_scheduled_research_executor()
+    await stop_tech_alert_scheduler()
 
 
 # ============================================================================

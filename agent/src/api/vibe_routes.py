@@ -806,6 +806,64 @@ def stats_tech_monitor(codes: str = "sz300136,sz002585", intraday: str = ""):
         return {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 
 
+@router.post("/stats/tech-monitor/record")
+def stats_tech_monitor_record(codes: str):
+    """记录当前技术快照，供后续按真实收盘数据做方向验证。"""
+    code_list = [c.strip() for c in codes.split(",") if c.strip()]
+    if not code_list:
+        raise HTTPException(status_code=400, detail="codes must not be empty")
+    try:
+        from analysis.tech_monitor import snapshot
+        from analysis.tech_signal_log import persist_items
+
+        result = persist_items(snapshot(code_list))
+        return {"available": True, **result}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[:120]}")
+
+
+@router.get("/stats/tech-monitor/scorecard")
+def stats_tech_monitor_scorecard(
+    dimension: str = "",
+    days: str = "1,3",
+    since: str = "",
+    oos_since: str = "",
+    cost_bps: float = 30,
+):
+    """读取技术信号方向诊断统计；不是可交易策略收益回测。"""
+    try:
+        day_values = tuple(int(value.strip()) for value in days.split(",") if value.strip())
+        if not day_values or any(value < 1 or value > 20 for value in day_values):
+            raise ValueError("days must contain values between 1 and 20")
+        from analysis.tech_signal_log import scorecard
+
+        return {"available": True, **scorecard(
+            dimension=dimension or None,
+            days=day_values,
+            since=since or None,
+            oos_since=oos_since or None,
+            cost_bps=cost_bps,
+        )}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[:120]}")
+
+
+@router.get("/stats/tech-monitor/t0-events")
+def stats_tech_monitor_t0_events(codes: str, lookback_days: int = 60, cost_bps: float = 30):
+    """回放本地5分钟K线中的做T事件及事件后的短周期价格空间。"""
+    code_list = [code.strip() for code in codes.split(",") if code.strip()]
+    try:
+        from analysis.tech_signal_log import t0_event_scorecard
+
+        return t0_event_scorecard(code_list, lookback_days=lookback_days, cost_bps=cost_bps)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[:120]}")
+
+
 _ENTRY_A_SECTORS = {
     "sz000158": "华为链",
     "sh600839": "华为链",

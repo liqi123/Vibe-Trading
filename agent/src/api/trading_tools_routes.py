@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -8283,6 +8284,31 @@ def _alert_code(a: dict) -> str:
     return key.split("|")[0] if key else ""
 
 
+_SELL_MSG_RE = re.compile(r"【卖出(?:·([^】]+))?】(.*)")
+
+
+def _normalize_sell_alert(a: dict) -> None:
+    """tech_monitor 写入的卖出告警只有 msg，反解 label/action/detail 供前端展示。"""
+    m = _SELL_MSG_RE.search(str(a.get("msg", "")))
+    if not m:
+        return
+    sig = m.group(1) or ""
+    if not a.get("label"):
+        a["label"] = sig or "分时卖点"
+    if not a.get("signal"):
+        a["signal"] = sig
+    rest = (m.group(2) or "").strip()
+    action, detail = rest, ""
+    if "：" in rest:
+        action, detail = rest.split("：", 1)
+    if not a.get("action"):
+        a["action"] = action.strip()
+    if not a.get("detail"):
+        a["detail"] = detail.strip()
+    if a.get("side") is None:
+        a["side"] = -1
+
+
 @router.get("/tech-watch/alerts")
 def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
     """读取技术指标监控告警 + 做T事件信号，供前端轮询 toast。
@@ -8378,11 +8404,35 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
                     "detail": detail,
                 })
             alerts = sorted(alerts + norm_sw, key=lambda x: str(x.get("ts", "")))
+        # 统一补全卖出告警展示字段（tech_monitor 写入的只有 msg）
+        for a in alerts:
+            if isinstance(a, dict) and "【卖出" in str(a.get("msg", "")):
+                _normalize_sell_alert(a)
+        # 同一 key 只保留最新一条，避免盘中重复告警挤掉其它信号
+        latest_by_key: dict[str, dict] = {}
+        no_key: list[dict] = []
+        for a in sorted((x for x in alerts if isinstance(x, dict)),
+                        key=lambda x: str(x.get("ts", ""))):
+            k = str(a.get("key") or "")
+            if k:
+                latest_by_key[k] = a
+            else:
+                no_key.append(a)
+        alerts = sorted(no_key + list(latest_by_key.values()),
+                        key=lambda x: str(x.get("ts", "")))
         if since_id:
+            matched = False
             for i, a in enumerate(alerts):
                 if str(a.get("id", "")) == since_id:
                     alerts = alerts[i + 1:]
+                    matched = True
                     break
+            if not matched and alerts:
+                # since_id 已失效：同 key 被新告警替换（latest_by_key 只留最新一条），
+                # 或被 append_alert_file 的 200 条滚动上限挤出文件。
+                # 此处绝不能回退成全量，否则前端会一次性重播全部历史告警；
+                # 只回最新一条，让前端把 lastId 校准到最新位置。
+                alerts = alerts[-1:]
         limit = max(1, min(int(limit or 50), 200))
         # 保留今日盘中止盈止损/分时卖点信号可见：若被窗口挤出则补入，再整体按时间排序
         today = datetime.now().strftime("%Y-%m-%d")
@@ -8403,6 +8453,18 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
     except Exception as exc:
         _log.error("tech-watch alerts failed: %s", exc, exc_info=True)
         return _err(str(exc), alerts=[])
+
+
+@router.get("/tech-watch/scheduler/status")
+def get_tech_watch_scheduler_status() -> dict:
+    """后端内置技术告警调度器运行状态（是否启用/运行/最近一轮）。"""
+    try:
+        from src.api.tech_alert_scheduler import get_tech_alert_scheduler_status
+
+        return _ok(**get_tech_alert_scheduler_status())
+    except Exception as exc:
+        _log.error("tech-watch scheduler status failed: %s", exc, exc_info=True)
+        return _err(str(exc))
 
 
 @router.post("/auction/tick-judge/llm/run")
