@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { useEffect, useRef, useState } from "react";
 import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
-import { Activity, BarChart3, Bot, Check, ChevronDown, FileText, Languages, Moon, Sun, Plus, Trash2, Pencil, MessageSquare, ChevronsLeft, ChevronsRight, Settings, Layers, Loader2 } from "lucide-react";
+import { Activity, BarChart3, Bot, Check, ChevronDown, FileText, Languages, Moon, Sun, Plus, Trash2, Pencil, MessageSquare, ChevronsLeft, ChevronsRight, Settings, Layers, Loader2, LayoutDashboard, Grid2X2, Network } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useDarkMode } from "@/hooks/useDarkMode";
 import { api, type SessionItem } from "@/lib/api";
@@ -18,14 +18,15 @@ export function Layout() {
 
   const NAV = [
     { to: "/", icon: BarChart3, label: t('layout.home') },
-    { to: "/overview", icon: BarChart3, label: t('layout.overview') },
+    { to: "/workbench", icon: LayoutDashboard, label: t('layout.workbench') },
+    { to: "/overview", icon: Activity, label: t('layout.overview') },
     { to: "/agent", icon: Bot, label: t('layout.agent') },
-    { to: "/tools", icon: Activity, label: t('layout.tools') },
+    { to: "/tools", icon: Grid2X2, label: t('layout.tools') },
     { to: "/runtime", icon: Activity, label: t('layout.runtime') },
     { to: "/reports", icon: FileText, label: t('layout.reports') },
     { to: "/alpha-zoo", icon: Layers, label: t('layout.alphaZoo') },
     { to: "/settings", icon: Settings, label: t('layout.settings') },
-    { to: "/correlation", icon: BarChart3, label: t('layout.correlation') },
+    { to: "/correlation", icon: Network, label: t('layout.correlation') },
   ];
   const { pathname } = useLocation();
   const [searchParams] = useSearchParams();

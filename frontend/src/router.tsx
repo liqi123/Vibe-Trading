@@ -34,6 +34,9 @@ const DailyScan = lazy(() =>
 const Tools = lazy(() =>
   import("@/pages/Tools").then((m) => ({ default: m.Tools })),
 );
+const Workbench = lazy(() =>
+  import("@/pages/Workbench").then((m) => ({ default: m.Workbench })),
+);
 const Watchlist = lazy(() =>
   import("@/pages/Watchlist").then((m) => ({ default: m.Watchlist })),
 );
@@ -152,6 +155,7 @@ export const router = createBrowserRouter([
       { path: "/alpha-zoo/:alphaId", element: wrap(AlphaZoo) },
       { path: "/overview", element: wrap(Overview) },
       { path: "/tools", element: wrap(Tools) },
+      { path: "/workbench", element: wrap(Workbench) },
       { path: "/paper-trading", element: wrap(PaperTrading) },
       { path: "/daily-scan", element: wrap(DailyScan) },
       { path: "/watchlist", element: wrap(Watchlist) },

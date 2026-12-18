@@ -134,7 +134,10 @@ describe("TechMonitor", () => {
           disclaimer: "参考",
         },
         signals: {
-          items: [{ name: "MACD金叉", side: 1, value: "形成", note: "日线" }],
+          items: [
+            { name: "MACD金叉", side: 1, value: "形成", note: "日线" },
+            { name: "量价形态", side: 1, value: "偏多", note: "量价配合" },
+          ],
           direction: "偏多",
           dir_side: 1,
           bull: 1,
@@ -190,13 +193,14 @@ describe("TechMonitor", () => {
     });
     render(<TechMonitor />);
 
-    expect(await screen.findByText("布林卖出提醒")).toBeInTheDocument();
+    expect(await screen.findByText("30分钟布林上轨卖出提醒")).toBeInTheDocument();
     expect(screen.getAllByText("可以买").length).toBeGreaterThan(0);
     expect(screen.getAllByText("均价线失守").length).toBeGreaterThan(0);
     expect(screen.getAllByText("卖出/离场").length).toBeGreaterThan(0);
     expect(screen.getAllByText("可正T(低吸)").length).toBeGreaterThan(0);
-    expect(screen.getByText("布林买入提醒")).toBeInTheDocument();
-    expect(screen.getByText("布林卖出提醒")).toBeInTheDocument();
+    expect(screen.getByText("30分钟布林下轨买入提醒")).toBeInTheDocument();
+    expect(screen.getByText("30分钟布林上轨卖出提醒")).toBeInTheDocument();
+    expect(screen.getByText(/上穿布林2σ上轨/)).toBeInTheDocument();
     expect(screen.getAllByText("买入提醒").length).toBeGreaterThan(0);
     expect(screen.getAllByText("卖出/离场").length).toBeGreaterThan(0);
     expect(screen.queryByText("量能枯竭（止跌确认）")).not.toBeInTheDocument();
@@ -205,14 +209,16 @@ describe("TechMonitor", () => {
     const alertSection = screen.getByText("买入 / 卖出 / 做T提醒").closest("section");
     expect(alertSection).not.toBeNull();
     const sellLevels = within(alertSection as HTMLElement).getAllByText("卖出/离场");
-    const watchLevel = within(alertSection as HTMLElement).getByText("观察/预警");
+    const watchLevel = within(alertSection as HTMLElement).getAllByText("观察/预警")
+      .find((node) => node.classList.contains("bg-amber-500/10"));
     expect(sellLevels.length).toBeGreaterThan(0);
     sellLevels.forEach((sellLevel) => expect(sellLevel).toHaveClass("bg-red-500/10", "text-red-600"));
     expect(watchLevel).toHaveClass("bg-amber-500/10", "text-amber-700");
     expect(within(alertSection as HTMLElement).queryByText("日线指标")).not.toBeInTheDocument();
-    expect(within(alertSection as HTMLElement).queryByText("MACD金叉")).not.toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText("MACD金叉")).toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).queryByText("量价形态")).not.toBeInTheDocument();
     expect(within(alertSection as HTMLElement).queryByText("周线指标")).not.toBeInTheDocument();
-    expect(within(alertSection as HTMLElement).queryByText("周线MACD死叉")).not.toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText("周线MACD死叉")).toBeInTheDocument();
     expect(within(alertSection as HTMLElement).queryByText("指标共振")).not.toBeInTheDocument();
     expect(within(alertSection as HTMLElement).queryByText("周线级别")).not.toBeInTheDocument();
     expect(within(alertSection as HTMLElement).queryByText("不买")).not.toBeInTheDocument();
@@ -270,15 +276,26 @@ describe("TechMonitor", () => {
           entry_low: 10.5,
           sector: "测试题材",
           pnl: 12.18,
-          alerts: [{
-            level: "confirm",
-            signal: "止盈保护",
-            label: "减仓提示",
-            action: "保护利润",
-            detail: "触发移动止盈",
-            price: 12.34,
-            pnl: 12.18,
-          }],
+          alerts: [
+            {
+              level: "confirm",
+              signal: "止盈保护",
+              label: "减仓提示",
+              action: "保护利润",
+              detail: "触发移动止盈",
+              price: 12.34,
+              pnl: 12.18,
+            },
+            {
+              level: "watch",
+              signal: "EMOTION_FADE",
+              label: "情绪退潮",
+              action: "降级取关",
+              detail: "全市场炸板率偏高、晋级率偏低",
+              price: 12.2,
+              pnl: 10,
+            },
+          ],
         }],
       },
     );
@@ -287,12 +304,14 @@ describe("TechMonitor", () => {
 
     const alertSection = (await screen.findByText("买入 / 卖出 / 做T提醒")).closest("section");
     expect(alertSection).not.toBeNull();
-    expect(within(alertSection as HTMLElement).getByText("卖出提醒")).toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getAllByText("卖出提醒")).toHaveLength(2);
     expect(within(alertSection as HTMLElement).getByText("减仓提示")).toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText("情绪退潮预警")).toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText(/全市场炸板率偏高、晋级率偏低/)).toBeInTheDocument();
     expect(screen.queryByText("Entry A 卖出信号")).not.toBeInTheDocument();
   });
 
-  it("hides sell and stop-loss alerts for non-exempt stocks while retaining buy and T alerts", async () => {
+  it("shows all buy, sell, and T alerts regardless of stock exemption", async () => {
     localStorage.setItem("tech_monitor_codes", JSON.stringify(["sz300136"]));
     configureApi(
       ["sz300136"],
@@ -364,9 +383,9 @@ describe("TechMonitor", () => {
     expect(within(alertSection as HTMLElement).getByText("可正T(低吸)")).toBeInTheDocument();
     expect(within(alertSection as HTMLElement).getByText("满足低吸条件")).toBeInTheDocument();
     expect(within(alertSection as HTMLElement).getByText("做T提醒")).toBeInTheDocument();
-    expect(within(alertSection as HTMLElement).queryByText("止损线触发")).not.toBeInTheDocument();
-    expect(within(alertSection as HTMLElement).queryByText("Entry A止损")).not.toBeInTheDocument();
-    expect(within(alertSection as HTMLElement).queryByText(/止损触发/)).not.toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText("止损线触发")).toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText("Entry A止损")).toBeInTheDocument();
+    expect(within(alertSection as HTMLElement).getByText(/止损触发/)).toBeInTheDocument();
     expect(screen.queryByText(/分时卖点信号（/)).not.toBeInTheDocument();
   });
 
@@ -564,8 +583,6 @@ describe("TechMonitor", () => {
     render(<TechMonitor />);
 
     expect(await screen.findByText("买入 / 卖出 / 做T提醒")).toBeInTheDocument();
-    expect(screen.getByText("多周期 MACD 阈值（5/15/30/60分·做T参考）")).not.toBeVisible();
-    expect(screen.getByText("布林3倍标准差做T（MA20±2/3σ·放量/底背离过滤）")).not.toBeVisible();
   });
 
 });

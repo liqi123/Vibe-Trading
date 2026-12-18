@@ -406,7 +406,15 @@ const CODES_STORAGE_KEY = "tech_monitor_codes";
 const isSellAlertExempt = (code: string, name: string) =>
   /^(?:sz)?002268$/i.test(code) || name.includes("电科网安");
 const isSellOrStopAlert = (...values: Array<string | undefined>) =>
-  /卖出|止损|止盈|减仓|离场|清仓|取关/.test(values.filter(Boolean).join(" "));
+  /卖出|卖点|卖|止损|止盈|减仓|离场|清仓|取关|死叉|情绪退潮|题材退潮|EMOTION_FADE|SECTOR_FADE|VWAP_BREAK/i
+    .test(values.filter(Boolean).join(" "));
+const actionReminderKind = (...values: Array<string | undefined>): "buy" | "sell" | "t0" | null => {
+  const text = values.filter(Boolean).join(" ");
+  if (isSellOrStopAlert(text)) return "sell";
+  if (/做T|正T|倒T|低吸|高抛/.test(text)) return "t0";
+  if (/买入|买点|买|开仓|可以买|强买|金叉|超卖/.test(text)) return "buy";
+  return null;
+};
 // 与后端 data.tencent_quotes.MARKET_PREFIX 一致：6/5/9→sh，8→bj，0/3→sz
 const MARKET_PREFIX: Record<string, string> = { "6": "sh", "5": "sh", "9": "sh", "8": "bj", "0": "sz", "3": "sz" };
 const normalizeCode = (raw: string): string | null => {
@@ -518,6 +526,12 @@ const signalTime = (value?: string | null, referenceTime?: string | null) => {
   return `${fallback} ${hour.padStart(2, "0")}:${minute}${second ? `:${second}` : ""}`;
 };
 const signalDateKey = (value?: string | null) => String(value || "").replace(/\D/g, "").slice(0, 8);
+const bollPeriodLabel = (period: string) => {
+  const minutes = /^m(\d+)$/i.exec(period)?.[1];
+  if (minutes) return `${minutes}分钟`;
+  if (period.toLowerCase() === "d") return "日线";
+  return period;
+};
 
 function Metric({ label, value, extra }: { label: string; value: string; extra?: string }) {
   return (
@@ -617,15 +631,18 @@ export function TechMonitor() {
     for (const alert of alerts) {
       const alertName = alert.name || alert.code || "后台告警";
       const alertText = [alert.msg, alert.label, alert.signal, alert.action, alert.detail].filter(Boolean).join(" ");
-      const sellAlert = isSellOrStopAlert(alertText);
-      const buyAlert = /买入|买点|开仓|可以买|强买/.test(alertText);
-      const tAlert = /做T|正T|倒T/.test(alertText);
-      if ((!sellAlert && !buyAlert && !tAlert) || (sellAlert && !isSellAlertExempt(alert.code || "", alertName))) continue;
+      const kind = actionReminderKind(alertText);
+      if (!kind) continue;
+      const label = /EMOTION_FADE|情绪退潮/i.test(alertText)
+        ? "情绪退潮预警"
+        : /SECTOR_FADE|题材退潮/i.test(alertText)
+          ? "题材退潮预警"
+          : alert.msg || alert.label || alert.signal || "技术告警";
       add(
         alert.code || "",
         alertName,
-        sellAlert ? "卖出提醒" : tAlert ? "做T提醒" : "买入提醒",
-        alert.msg || alert.label || alert.signal || "技术告警",
+        kind === "sell" ? "卖出提醒" : kind === "t0" ? "做T提醒" : "买入提醒",
+        label,
         [alert.action, alert.detail].filter(Boolean).join(" · "),
         alert.ts,
         alert.level || "mid",
@@ -643,32 +660,56 @@ export function TechMonitor() {
         add(item.code, item.name, "分时买入", "可以买", item.tjudge.reason, item.tjudge.time || baseTime, "high", stale, item.price);
       }
 
-      if (isSellAlertExempt(item.code, item.name)) {
-        for (const signal of item.sell?.signals || []) {
-          add(item.code, item.name, "分时卖点", signal.label || signal.signal || "卖点信号", [
-            signal.level === "confirm" ? "卖出/离场" : "观察/预警",
-            signal.action,
-            signal.detail,
-          ].filter(Boolean).join(" · "), item.sell?.time || baseTime, signal.level === "confirm" ? "high" : "mid", stale, signal.price ?? item.price);
-        }
+      for (const signal of item.sell?.signals || []) {
+        add(item.code, item.name, "卖出提醒", signal.label || signal.signal || "卖点信号", [
+          signal.level === "confirm" ? "卖出/离场" : "观察/预警",
+          signal.action,
+          signal.detail,
+        ].filter(Boolean).join(" · "), item.sell?.time || baseTime, signal.level === "confirm" ? "high" : "mid", stale, signal.price ?? item.price);
       }
 
       if (item.t0 && /正T|倒T|不做T/.test(item.t0.verdict)) {
         add(item.code, item.name, "做T提醒", item.t0.verdict, item.t0.reason || "", baseTime, "mid", stale, item.price);
       }
+      for (const signal of item.signals?.items || []) {
+        const kind = actionReminderKind(signal.name, signal.value, signal.note);
+        if (!kind || !signal.side) continue;
+        add(item.code, item.name, kind === "sell" ? "卖出提醒" : kind === "buy" ? "买入提醒" : "做T提醒", signal.name,
+          [signal.value, signal.note].filter(Boolean).join(" · "), baseTime,
+          "high", stale, item.price);
+      }
+      for (const period of item.multi_macd?.periods || []) {
+        for (const signal of period.items || []) {
+          const kind = actionReminderKind(signal.name, signal.value, signal.note);
+          if (!kind || !signal.side) continue;
+          add(item.code, item.name, kind === "sell" ? "卖出提醒" : kind === "buy" ? "买入提醒" : "做T提醒",
+            `${period.period.toUpperCase()} ${signal.name}`, signal.note,
+            period.time || baseTime, "high", stale, item.price);
+        }
+      }
+      for (const signal of item.weekly?.items || []) {
+        const kind = actionReminderKind(signal.name, signal.note);
+        if (!kind || !signal.side) continue;
+        add(item.code, item.name, kind === "sell" ? "卖出提醒" : kind === "buy" ? "买入提醒" : "做T提醒",
+          signal.name.startsWith("周线") ? signal.name : `周线 ${signal.name}`,
+          signal.note, item.weekly?.last_week || baseTime,
+          "high", stale, item.price);
+      }
       const quoteDate = signalDateKey(item.quote_time) || signalDateKey(item.data_quality?.intraday_last_time);
       for (const row of item.t0_boll || []) {
         for (const signal of row.recent_signals || []) {
           if (!quoteDate || signalDateKey(signal.dt) !== quoteDate) continue;
-          const sellSignal = /卖/.test(signal.kind);
-          const buySignal = /买/.test(signal.kind);
-          if (!sellSignal && !buySignal) continue;
+          const kind = actionReminderKind(signal.kind);
+          if (kind !== "sell" && kind !== "buy") continue;
+          const sellSignal = kind === "sell";
           add(
             item.code,
             item.name,
             sellSignal ? "布林卖出提醒" : "布林买入提醒",
-            `${row.period.toUpperCase()} ${signal.kind}`,
-            `触发价 ${fmt(signal.price, 2)}`,
+            `${bollPeriodLabel(row.period)}布林${sellSignal ? "上轨卖出" : "下轨买入"}提醒`,
+            sellSignal
+              ? `周期K线最高价上穿布林2σ上轨；触发价 ${fmt(signal.price, 2)}，信号参考非自动下单`
+              : `周期K线下探3σ下轨，且满足放量或底背离过滤；触发价 ${fmt(signal.price, 2)}，信号参考非自动下单`,
             signal.dt || row.last_dt || baseTime,
             "high",
             stale,
@@ -679,19 +720,24 @@ export function TechMonitor() {
     }
 
     for (const item of entryItems) {
-      if (isSellAlertExempt(item.code, item.name)) {
-        for (const alert of item.alerts || []) {
-          const text = [alert.label, alert.signal, alert.action, alert.detail].filter(Boolean).join(" ");
-          if (!isSellOrStopAlert(text) && !/买入|买点|开仓|可以买|强买|做T|正T|倒T/.test(text)) continue;
-          const sellAlert = isSellOrStopAlert(text);
-          add(item.code, item.name, sellAlert ? "卖出提醒" : /做T|正T|倒T/.test(text) ? "做T提醒" : "买入提醒", alert.label || alert.signal, [alert.action, alert.detail].filter(Boolean).join(" · "), entryAsOf, alert.level === "confirm" ? "high" : "mid", false, alert.price);
-        }
-        for (const event of item.events || []) {
-          const eventText = [event.level, event.msg].filter(Boolean).join(" ");
-          if (!isSellOrStopAlert(eventText) && !/买入|买点|开仓|可以买|强买|做T|正T|倒T/.test(eventText)) continue;
-          const sellAlert = isSellOrStopAlert(eventText);
-          add(item.code, item.name, sellAlert ? "卖出提醒" : /做T|正T|倒T/.test(eventText) ? "做T提醒" : "买入提醒", `[${event.level}${event.grade ? `·${event.grade}` : ""}] ${event.msg}`, "", event.time, sellAlert ? "high" : "mid", false, event.price ?? null);
-        }
+      for (const alert of item.alerts || []) {
+        const kind = actionReminderKind(alert.label, alert.signal, alert.action, alert.detail);
+        if (!kind) continue;
+        const label = /EMOTION_FADE|情绪退潮/i.test(`${alert.signal} ${alert.label}`)
+          ? "情绪退潮预警"
+          : /SECTOR_FADE|题材退潮/i.test(`${alert.signal} ${alert.label}`)
+            ? "题材退潮预警"
+            : alert.label || alert.signal;
+        add(item.code, item.name, kind === "sell" ? "卖出提醒" : kind === "t0" ? "做T提醒" : "买入提醒",
+          label, [alert.action, alert.detail].filter(Boolean).join(" · "),
+          entryAsOf, alert.level === "confirm" ? "high" : "mid", false, alert.price);
+      }
+      for (const event of item.events || []) {
+        const kind = actionReminderKind(event.level, event.msg);
+        if (!kind) continue;
+        add(item.code, item.name, kind === "sell" ? "卖出提醒" : kind === "t0" ? "做T提醒" : "买入提醒",
+          `[${event.level}${event.grade ? `·${event.grade}` : ""}] ${event.msg}`, "",
+          event.time, kind === "sell" ? "high" : "mid", false, event.price ?? null);
       }
     }
 
@@ -1120,35 +1166,47 @@ export function TechMonitor() {
           <div className="text-xs text-muted-foreground">当前没有已触发的技术信号。</div>
         ) : (
           <div className="max-h-[28rem] space-y-1 overflow-y-auto">
-            {signalFeed.map((signal) => (
+            {signalFeed.map((signal) => {
+              const isSell = signal.category.includes("卖") || isSellOrStopAlert(signal.label, signal.detail);
+              const sellSignal = isSell && signal.level === "high";
+              const buySignal = signal.category.includes("买");
+              const tone: "red" | "emerald" | "sky" | "amber" = sellSignal ? "red" : buySignal ? "emerald" :
+                signal.level === "low" ? "sky" : "amber";
+              const toneClasses: Record<typeof tone, string> = {
+                red: "border-red-500/30 bg-red-500/10 text-red-600",
+                emerald: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700",
+                sky: "border-sky-500/30 bg-sky-500/10 text-sky-600",
+                amber: "border-amber-500/30 bg-amber-500/10 text-amber-700",
+              };
+              const toneText: Record<typeof tone, string> = {
+                red: "text-red-600",
+                emerald: "text-emerald-700",
+                sky: "text-sky-600",
+                amber: "text-amber-700",
+              };
+              const toneBorder: Record<typeof tone, string> = {
+                red: "border-l-red-500",
+                emerald: "border-l-emerald-500",
+                sky: "border-l-sky-500",
+                amber: "border-l-amber-500",
+              };
+              const levelLabel = isSell
+                ? sellSignal ? "卖出/离场" : "观察/预警"
+                : buySignal ? "买入提醒"
+                  : signal.level === "high" ? "高" : signal.level === "low" ? "低" : "中";
+              return (
               <div key={signal.key} className={cn(
                 "flex items-start justify-between gap-3 border-b border-l-2 py-1.5 pl-2 last:border-b-0",
-                signal.level === "high" ? "border-l-red-500" :
-                  signal.level === "low" ? "border-l-sky-500" : "border-l-amber-500",
+                toneBorder[tone],
               )}>
                 <span className="flex min-w-0 items-start gap-1.5 text-[11px]">
-                  <span className={cn("mt-0.5 shrink-0 font-mono font-bold",
-                    signal.level === "high" ? "text-red-500" : signal.level === "low" ? "text-sky-500" : "text-amber-500")}>
-                    {signal.level === "high" ? "!" : signal.level === "low" ? "·" : "~"}
+                  <span className={cn("mt-0.5 shrink-0 font-mono font-bold", toneText[tone])}>
+                    {sellSignal ? "!" : buySignal ? "+" : signal.level === "low" ? "·" : "~"}
                   </span>
                   <span className="min-w-0">
                     <span className="font-medium">{signal.name} <span className="font-mono text-muted-foreground">{signal.code}</span></span>
                     <span className="ml-1 rounded bg-muted px-1 py-0.5 text-[9px] text-muted-foreground">{signal.category}</span>
-                    {(() => {
-                      const sellSignal = signal.category.includes("卖") || isSellOrStopAlert(signal.label, signal.detail);
-                      const buySignal = signal.category.includes("买");
-                      const levelClass = signal.level === "high"
-                        ? "border-red-500/30 bg-red-500/10 text-red-600"
-                        : signal.level === "low"
-                          ? "border-sky-500/30 bg-sky-500/10 text-sky-600"
-                          : "border-amber-500/30 bg-amber-500/10 text-amber-700";
-                      const levelLabel = signal.level === "high"
-                        ? sellSignal ? "卖出/离场" : buySignal ? "买入提醒" : "高"
-                        : signal.level === "low"
-                          ? "低"
-                          : sellSignal ? "观察/预警" : "中";
-                      return <span className={cn("ml-1 rounded border px-1 py-0.5 text-[9px] font-semibold", levelClass)}>{levelLabel}</span>;
-                    })()}
+                    <span className={cn("ml-1 rounded border px-1 py-0.5 text-[9px] font-semibold", toneClasses[tone])}>{levelLabel}</span>
                     {signal.stale && <span className="ml-1 rounded bg-amber-500/10 px-1 py-0.5 text-[9px] text-amber-600">行情过期，仍保留</span>}
                     <span className="mt-0.5 block text-foreground/90">{signal.label}</span>
                     {signal.detail && <span className="block leading-snug text-muted-foreground">{signal.detail}</span>}
@@ -1159,7 +1217,8 @@ export function TechMonitor() {
                   <span className="block">{signal.time}</span>
                 </span>
               </div>
-            ))}
+            );
+            })}
           </div>
         )}
       </section>

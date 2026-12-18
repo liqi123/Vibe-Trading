@@ -218,6 +218,22 @@ def _load_industry_map() -> dict:
         return {}
 
 
+def _wb_industry_map() -> dict:
+    """工作台行业映射：优先本地同花顺二级行业（离线可用、0.4s），回退东财缓存。
+
+    东财 clist 在部分网络环境下不可达，纯东财映射会整片为空 —— 成交额榜少了行业标签就没法
+    看主线，所以这里用本地表兜底。
+    """
+    try:
+        from data.sector_utils import get_industry_map_ths_first
+        m = get_industry_map_ths_first()
+        if m:
+            return m
+    except Exception:  # noqa: BLE001
+        pass
+    return _load_industry_map()
+
+
 # ---------------------------------------------------------------------------
 # Expectation Management (预期管理)
 # ---------------------------------------------------------------------------
@@ -2275,6 +2291,210 @@ def get_stock_indicators(code: str) -> dict:
         db.close()
 
 
+def _compute_indicators_for_codes(codes: list[str]) -> dict:
+    """批量计算多只股票的 MA/RSI，供工作台一次性下发。
+
+    与 GET /stock/{code}/indicators 同口径（同一份 daily_kline 计算逻辑），
+    但一次查库算完所有票，避免前端为 12 只票发 12 个请求。
+    """
+    out: dict = {}
+    if not codes:
+        return out
+    db = _get_db()
+    if db is None:
+        return out
+    try:
+        cur = db.cursor()
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(daily_kline)").fetchall()}
+        date_col = "trade_date" if "trade_date" in cols else "date"
+        for code in codes:
+            try:
+                cur.execute(
+                    f"SELECT close, volume FROM daily_kline "
+                    f"WHERE code = ? ORDER BY {date_col} DESC LIMIT 120",
+                    (code,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    continue
+                closes = [r[0] for r in reversed(rows)]
+                volumes = [r[1] for r in reversed(rows)]
+
+                def _ma(data: list, n: int) -> float | None:
+                    if len(data) < n:
+                        return None
+                    return sum(data[-n:]) / n
+
+                def _rsi(data: list, n: int = 14) -> float | None:
+                    if len(data) < n + 1:
+                        return None
+                    gains, losses = [], []
+                    for i in range(-n, 0):
+                        diff = data[i] - data[i - 1]
+                        gains.append(max(diff, 0))
+                        losses.append(max(-diff, 0))
+                    avg_gain = sum(gains) / n
+                    avg_loss = sum(losses) / n
+                    if avg_loss == 0:
+                        return 100.0
+                    rs = avg_gain / avg_loss
+                    return round(100 - 100 / (1 + rs), 2)
+
+                out[code] = {
+                    "ma5": _ma(closes, 5),
+                    "ma10": _ma(closes, 10),
+                    "ma20": _ma(closes, 20),
+                    "ma60": _ma(closes, 60),
+                    "rsi14": _rsi(closes),
+                }
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("indicator compute failed for %s: %s", code, exc)
+                continue
+    finally:
+        db.close()
+    return out
+
+
+# 信号类型识别：告警 key / msg → 归类，用于工作台的「技术信号分布」
+_WB_SIGNAL_TYPES: list[tuple[str, str]] = [
+    ("VWAP_LOSE", "跌破均价"),
+    ("BELOW_VWAP_RUN", "压均价线"),
+    ("FAKE_RALLY", "冲高回落"),
+    ("ATR_STOP", "ATR止损"),
+    ("DIRFLIP", "技术翻偏"),
+    ("MACD", "MACD"),
+    ("SELL", "卖出信号"),
+    ("LIMIT", "逼近涨跌停"),
+    ("LEVEL", "关键位"),
+    ("MA5", "均线MA5"),
+    ("T0", "做T"),
+]
+
+
+def _wb_signal_category(alert: dict) -> str:
+    """把一条告警归类到信号类型（取 key 段优先，其次扫 msg）。"""
+    key = str(alert.get("key") or "").upper()
+    msg = str(alert.get("msg") or alert.get("detail") or "").upper()
+    for token, label in _WB_SIGNAL_TYPES:
+        if token in key:
+            return label
+    for token, label in _WB_SIGNAL_TYPES:
+        if token in msg:
+            return label
+    return "其他"
+
+
+def _wb_alert_stats(alerts: list, positions: list) -> dict:
+    """告警统计：类型分布 + 按个股的压力（条数 / 高危数 / 类型明细）。"""
+    by_type: dict = {}
+    per_stock: dict = {}
+    for a in alerts:
+        if not isinstance(a, dict):
+            continue
+        cat = _wb_signal_category(a)
+        by_type[cat] = by_type.get(cat, 0) + 1
+        code = str(_alert_code(a) or "")
+        if not code:
+            continue
+        slot = per_stock.setdefault(code, {"n": 0, "high": 0, "types": {}})
+        slot["n"] += 1
+        if str(a.get("level") or "") == "high":
+            slot["high"] += 1
+        slot["types"][cat] = slot["types"].get(cat, 0) + 1
+    total = sum(by_type.values())
+    types = sorted(by_type.items(), key=lambda kv: -kv[1])
+    # 每只票的类型明细降序排列（前端直接渲染标签）
+    for slot in per_stock.values():
+        slot["types"] = [
+            {"label": k, "count": v}
+            for k, v in sorted(slot["types"].items(), key=lambda kv: -kv[1])[:4]
+        ]
+    return {
+        "total": total,
+        "by_type": [{"label": k, "count": v} for k, v in types],
+        "per_stock": per_stock,
+    }
+
+
+def _wb_sample_alerts_by_code(alerts: list, limit: int) -> list:
+    """按个股均匀采样告警，避免同一票同一时刻的告警把配额占满。
+
+    告警按 ts 倒序后直接截断，会出现"只有 1 只票有告警、其余票看不到"的情况
+    （同一轮扫描会同时产出几十条同一只票的信号）。这里改成先按 code 分组，
+    每组按时间倒序取若干条，再按组交错合并，保证每只票都露脸。
+
+    组内排序额外做一层"实质信号优先"：带完整推理链的卖出/止损/技术翻偏类告警
+    排在前面，单纯的价格关键位提醒靠后 —— 否则一只票的十几条"下破关键位"会
+    把真正该看的结论淹掉。
+    """
+    if limit <= 0 or not alerts:
+        return []
+    groups: dict = {}
+    for a in alerts:
+        if not isinstance(a, dict):
+            continue
+        code = str(_alert_code(a) or "")
+        groups.setdefault(code, []).append(a)
+
+    def _rank(a: dict) -> tuple:
+        """组内排序键：实质信号 > 高危 > 时间倒序。"""
+        key = str(a.get("key") or "").upper()
+        msg = str(a.get("msg") or a.get("detail") or "")
+        substantive = 1 if ("SELL" in key or "【" in msg) else 0
+        high = 1 if str(a.get("level") or "") == "high" else 0
+        return (-substantive, -high)
+
+    for code, rows in groups.items():
+        # 稳定排序：先按实质程度，再按原序（已是 ts 倒序）
+        rows.sort(key=_rank)
+
+    per_group = max(2, limit // max(1, len(groups)))
+    picked: list = []
+    depth = 0
+    while len(picked) < limit:
+        added = False
+        for code in groups:
+            rows = groups[code]
+            if depth < len(rows):
+                picked.append(rows[depth])
+                added = True
+                if len(picked) >= limit:
+                    break
+        if not added:
+            break
+        depth += 1
+        if depth >= per_group:
+            # 已达到每组配额上限，剩余名额让给还有余量的组
+            groups = {c: r for c, r in groups.items() if depth < len(r)}
+            if not groups:
+                break
+    return picked
+
+
+def _wb_alert_freshness(latest_ts: str | None) -> dict:
+    """告警流新鲜度：最新一条信号距今多久（盘中是否还在持续产出）。"""
+    if not latest_ts:
+        return {"latest_ts": None, "age_minutes": None, "level": "none"}
+    try:
+        ts = datetime.strptime(str(latest_ts)[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return {"latest_ts": str(latest_ts), "age_minutes": None, "level": "unknown"}
+    age = (datetime.now() - ts).total_seconds() / 60.0
+    if age <= 5:
+        level = "live"       # 5 分钟内 → 监控线程正在盘中持续产出
+    elif age <= 30:
+        level = "recent"
+    elif age <= 180:
+        level = "stale"
+    else:
+        level = "old"        # 超过 3 小时：今天基本没跑起来
+    return {
+        "latest_ts": ts.strftime("%Y-%m-%d %H:%M:%S"),
+        "age_minutes": round(age, 1),
+        "level": level,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Market Overview (市场概览)
 # ---------------------------------------------------------------------------
@@ -2322,61 +2542,102 @@ def get_market_overview() -> dict:
         db.close()
 
 
-_market_cache: dict | None = None
-_market_cache_time: float = 0
-MARKET_CACHE_TTL = 30  # seconds
+_market_snapshot_cache: dict | None = None
+_market_snapshot_time: float = 0
+MARKET_SNAPSHOT_TTL = 30  # seconds
 
 
-@router.get("/market/realtime")
-def get_market_realtime() -> dict:
-    """Real-time market advance/decline stats via Tencent API (cached 30s)."""
-    global _market_cache, _market_cache_time
+def _market_snapshot(limit: int = 20) -> dict:
+    """全市场实时快照（腾讯批量行情，30s 缓存）。
+
+    返回：涨跌家数 / 涨跌停家数 / 实时成交额榜 TOP N / 行情时间戳。
+    盘中取到的是「此刻」的盘面；盘后取到的是当日收盘快照（成交额榜仍是当日最终值）。
+    """
+    global _market_snapshot_cache, _market_snapshot_time
     now = time.time()
-    if _market_cache is not None and now - _market_cache_time < MARKET_CACHE_TTL:
-        return _market_cache
+    if (
+        _market_snapshot_cache is not None
+        and now - _market_snapshot_time < MARKET_SNAPSHOT_TTL
+        and len(_market_snapshot_cache.get("top_amount") or []) >= max(int(limit), 1)
+    ):
+        return _market_snapshot_cache
 
     db = _get_db()
     if db is None:
         raise HTTPException(status_code=503, detail="Database not available")
     try:
         cur = db.cursor()
-        cur.execute(f"SELECT code FROM {_stock_table()} WHERE code LIKE 'sh60%' OR code LIKE 'sz00%' OR code LIKE 'sz30%'")
+        cur.execute(
+            f"SELECT code FROM {_stock_table(db)} WHERE code LIKE 'sh60%' "
+            f"OR code LIKE 'sz00%' OR code LIKE 'sz30%'"
+        )
         codes_raw = [r[0] for r in cur.fetchall()]
     finally:
         db.close()
 
     from data.tencent_quotes import fetch_detail
 
+    quotes = fetch_detail(codes_raw) if codes_raw else {}
     up = down = flat = limit_up = limit_down = 0
-    if codes_raw:
-        quotes = fetch_detail(codes_raw)
-        for full_code, q in quotes.items():
-            chg = q["change_pct"]
-            if chg > 0:
-                up += 1
-            elif chg < 0:
-                down += 1
-            else:
-                flat += 1
-            price = q["price"]
-            prev_close = q["prev_close"]
-            if prev_close > 0 and price > 0:
-                actual_pct = (price - prev_close) / prev_close
-                threshold = 0.198 if full_code.startswith(("sh68", "sz30")) else 0.098
-                if actual_pct >= threshold:
-                    limit_up += 1
-                elif actual_pct <= -threshold:
-                    limit_down += 1
+    quote_time = ""
+    for full_code, q in quotes.items():
+        chg = q["change_pct"]
+        if chg > 0:
+            up += 1
+        elif chg < 0:
+            down += 1
+        else:
+            flat += 1
+        price = q["price"]
+        prev_close = q["prev_close"]
+        if prev_close > 0 and price > 0:
+            actual_pct = (price - prev_close) / prev_close
+            threshold = 0.198 if full_code.startswith(("sh68", "sz30")) else 0.098
+            if actual_pct >= threshold:
+                limit_up += 1
+            elif actual_pct <= -threshold:
+                limit_down += 1
+        qt = str(q.get("quote_time") or "")
+        if qt > quote_time:
+            quote_time = qt
+
+    # 实时成交额榜：按当日累计成交额（万元）排序 —— 盘中排的是此刻的榜，不是昨天收盘的榜
+    top_amount = []
+    for full_code, q in sorted(
+        quotes.items(), key=lambda kv: -(kv[1].get("amount") or 0)
+    )[: max(int(limit), 1)]:
+        top_amount.append({
+            "code": full_code,
+            "name": q.get("name") or "",
+            "price": q.get("price"),
+            "pct": q.get("change_pct"),
+            "amount": q.get("amount") or 0,        # 万元
+            "quote_time": q.get("quote_time") or "",
+        })
 
     result = {
         "up": up, "down": down, "flat": flat,
         "limit_up": limit_up, "limit_down": limit_down,
         "total": up + down + flat,
-        "_cached": _market_cache is not None,
+        "as_of": datetime.now().strftime("%H:%M:%S"),
+        "quote_time": quote_time,
+        "top_amount": top_amount,
     }
-    _market_cache = result
-    _market_cache_time = now
+    _market_snapshot_cache = result
+    _market_snapshot_time = now
     return result
+
+
+@router.get("/market/realtime")
+def get_market_realtime() -> dict:
+    """Real-time market advance/decline stats via Tencent API (cached 30s)."""
+    snap = _market_snapshot(limit=20)
+    return {
+        "up": snap["up"], "down": snap["down"], "flat": snap["flat"],
+        "limit_up": snap["limit_up"], "limit_down": snap["limit_down"],
+        "total": snap["total"],
+        "as_of": snap["as_of"], "quote_time": snap["quote_time"],
+    }
 
 
 def _get_auction_breadth(date_str: str = None) -> dict:
@@ -2501,10 +2762,10 @@ _review_cache: dict = {}
 _REVIEW_TTL = 300  # 5 分钟；数据源为空的结果不缓存，下次请求直接重试
 
 
-def _review_cached(key: str, fn, valid=bool):
+def _review_cached(key: str, fn, valid=bool, ttl: float | None = None):
     now = time.time()
     hit = _review_cache.get(key)
-    if hit and now - hit[0] < _REVIEW_TTL:
+    if hit and now - hit[0] < (ttl if ttl is not None else _REVIEW_TTL):
         return hit[1]
     val = fn()
     if valid(val):
@@ -2596,10 +2857,15 @@ def get_global_indices() -> list[dict]:
 _EM_ZT_UT = "7eea3edcaed734bea9cbfc24409ed989"
 
 
-def _em_zt_pool(endpoint: str, date_str: str, sort: str = "fbt:asc") -> list[dict]:
-    """东财涨停板行情中心原始池（push2ex）。
-    endpoint: getTopicZTPool(涨停) / getTopicZBPool(炸板) / getTopicDTPool(跌停) / getYesterdayZTPool(昨涨停)
-    date: YYYYMMDD 交易日；非交易日/参数错 → []。"""
+def _em_zt_pool_raw(endpoint: str, date_str: str, sort: str = "fbt:asc") -> dict:
+    """东财涨停板行情中心原始池（push2ex）—— 返回 {pool, tc, qdate}。
+
+    ⚠️ 两个坑，都实测过：
+      1. **`qdate` 不可信**：无论请求哪一天，它都返回「最近有数据的那天」
+         （请求 20261217 也返回 qdate=20261218）。真正的池日期只能靠**内容**判断。
+      2. **`getYesterdayZTPool` 的 pool 恒为空列表**，但 `tc` 是对的（昨涨停家数）。
+         所以昨涨停家数要用 `tc`，拿不到再回退到「上一交易日涨停池」的条数。
+    """
     from data.eastmoney import em_get
 
     url = f"https://push2ex.eastmoney.com/{endpoint}"
@@ -2608,9 +2874,67 @@ def _em_zt_pool(endpoint: str, date_str: str, sort: str = "fbt:asc") -> list[dic
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
     try:
         r = em_get(url, params=params, headers=headers, timeout=10)
-        return (r.json().get("data") or {}).get("pool") or []
+        data = (r.json().get("data") or {})
+        return {"pool": data.get("pool") or [], "tc": data.get("tc"), "qdate": data.get("qdate")}
     except Exception:
-        return []
+        return {"pool": [], "tc": None, "qdate": None}
+
+
+def _em_zt_pool(endpoint: str, date_str: str, sort: str = "fbt:asc") -> list[dict]:
+    """东财涨停板行情中心原始池（push2ex）。
+    endpoint: getTopicZTPool(涨停) / getTopicZBPool(炸板) / getTopicDTPool(跌停) / getYesterdayZTPool(昨涨停)
+    date: YYYYMMDD 交易日；非交易日/参数错 → []。
+
+    ⚠️ 非交易日**不会返回空**，而是返回「最近一个交易日的池」（实测请求 20261219
+       拿到 20261218 的 50 家）。所以调用方必须自己保证 date 是交易日，
+       否则会把上一场的数据当成今天的。
+    """
+    return _em_zt_pool_raw(endpoint, date_str, sort)["pool"]
+
+
+def _wb_is_trade_day(d) -> bool:
+    """d 是否 A 股交易日（本地日历，2026 节假日已含；取不到则退化为工作日判断）。"""
+    try:
+        from data.trading_calendar import is_trading_day
+        return bool(is_trading_day(d))
+    except Exception:  # noqa: BLE001
+        return getattr(d, "weekday", lambda: 5)() < 5
+
+
+def _wb_prev_trade_day(d):
+    """d 的上一个交易日（date 对象）；取不到返回 None。"""
+    try:
+        from data.trading_calendar import prev_trading_day
+        return prev_trading_day(d)
+    except Exception:  # noqa: BLE001
+        out = d - timedelta(days=1)
+        for _ in range(30):
+            if _wb_is_trade_day(out):
+                return out
+            out -= timedelta(days=1)
+        return None
+
+
+def _wb_resolve_session_pool(back_days: int = 12):
+    """解析「当前有效的那一场涨停池」。
+
+    返回 ``(target_date, target_pool)``：
+      - 盘中交易日 → target = 今天，pool = 今天的实时池（随盘变化）
+      - 盘后 / 非交易日 → target = 最近一个交易日，pool = 那一场的定稿池
+
+    ⚠️ 必须**只在交易日上回溯**：东财涨停池对非交易日的请求会返回最近交易日的池
+       （实测请求 20261219 拿到 20261218 的 50 家），不按交易日过滤就会把
+       上一场的数据挂到今天的日期上。
+    """
+    today = datetime.now().date()
+    for back in range(back_days):
+        d = today - timedelta(days=back)
+        if not _wb_is_trade_day(d):
+            continue
+        pool = _em_zt_pool("getTopicZTPool", d.strftime("%Y%m%d"), "fbt:asc")
+        if pool:
+            return d, pool
+    return None, []
 
 
 def _em_f(v):
@@ -2619,27 +2943,28 @@ def _em_f(v):
 
 
 @router.get("/market/emotion")
-def get_short_term_emotion() -> dict:
+def get_short_term_emotion(max_age: float | None = None) -> dict:
     """短线情绪（聚合口径）：连板梯队 / 最高连板 / 炸板率 / 封板率 / 晋级率 / 涨跌停家数 + 连板股清单。
-    数据源＝东财涨停板四池（push2ex）。"""
+    数据源＝东财涨停板四池（push2ex）。
+
+    max_age：缓存有效期（秒）。工作台盘中用 20s，避免封板率/炸板率滞后 5 分钟。
+    """
     def build():
-        # 定位最近交易日：从今天往前回溯，第一日有涨停池即取（非交易日/盘前返空则继续回溯）
+        # 定位「当前有效的那一场」：只在**交易日**上回溯。
+        # ⚠️ 东财涨停池对非交易日的请求会返回最近交易日的池（实测请求 20261219
+        #    拿到 20261218 的 50 家）。原来直接按「今天往前回溯」，
+        #    非交易日会把 date 标成请求日、数据却是上一场的 → 日期与内容对不上。
         from collections import Counter
 
         today = datetime.now().date()
-        resolved, zt = "", []
-        for back in range(8):
-            d = (today - timedelta(days=back)).strftime("%Y%m%d")
-            zt = _em_zt_pool("getTopicZTPool", d, "fbt:asc")
-            if zt:
-                resolved = d
-                break
-        if not resolved:
+        target, zt = _wb_resolve_session_pool()
+        if not target:
             return {}
+        resolved = target.strftime("%Y%m%d")
+        is_today = target == today
 
         zb = _em_zt_pool("getTopicZBPool", resolved, "fbt:asc")    # 炸板池
         dt = _em_zt_pool("getTopicDTPool", resolved, "fund:asc")   # 跌停池
-        yzt = _em_zt_pool("getYesterdayZTPool", resolved, "zs:desc")  # 昨涨停池
 
         boards = [_em_num(p.get("lbc")) or 1 for p in zt]          # 每只连板数（缺省按 1 板）
         lianban = [b for b in boards if b >= 2]                    # 2 板及以上（连板）
@@ -2661,15 +2986,28 @@ def get_short_term_emotion() -> dict:
             key=lambda x: (-x["boards"], -(x["amount"] or 0)),
         )
 
-        zt_count, zb_count, yzt_count = len(zt), len(zb), len(yzt)
+        # 昨涨停家数（晋级率的分母）：
+        #   `getYesterdayZTPool` 的 pool 恒空，只能取 tc；再用「上一交易日涨停池」条数兜底。
+        yzt_meta = _em_zt_pool_raw("getYesterdayZTPool", resolved, "zs:desc")
+        yzt_count = yzt_meta.get("tc") or 0
+        prev_day = _wb_prev_trade_day(target)
+        prev_pool = []
+        if prev_day:
+            prev_pool = _em_zt_pool("getTopicZTPool", prev_day.strftime("%Y%m%d"), "fbt:asc")
+            yzt_count = len(prev_pool) or yzt_count
+
+        zt_count, zb_count = len(zt), len(zb)
         attempts = zt_count + zb_count                              # 尝试涨停 = 封住 + 炸板
         seal_rate = round(zt_count / attempts, 3) if attempts else None      # 封板率
         break_rate = round(zb_count / attempts, 3) if attempts else None     # 炸板率
-        # 晋级率＝今日 2 板+（＝昨涨停今又停）÷ 昨日涨停家数
+        # 晋级率＝本场 2 板+（＝昨涨停今又停）÷ 昨涨停家数
         promotion_rate = round(len(lianban) / yzt_count, 3) if yzt_count else None
 
         return {
             "date": f"{resolved[:4]}-{resolved[4:6]}-{resolved[6:]}",
+            # is_today=False → 这一场已经收盘定稿（不是"今天的盘中实时"）
+            "is_today": is_today,
+            "basis": "intraday" if is_today else "close",
             "zt_count": zt_count, "dt_count": len(dt), "zb_count": zb_count,
             "max_boards": max(boards) if boards else 0,
             "lianban_count": len(lianban), "ladder": ladder,
@@ -2677,7 +3015,7 @@ def get_short_term_emotion() -> dict:
             "seal_rate": seal_rate, "break_rate": break_rate,
             "promotion_rate": promotion_rate, "yzt_count": yzt_count,
         }
-    return _review_cached("emotion", build)
+    return _review_cached("emotion", build, ttl=max_age)
 
 
 
@@ -8497,6 +8835,743 @@ def run_tick_judge_llm(date: str = "") -> dict:
         return _err(str(exc))
 
 
+# ---------------------------------------------------------------------------
+# 盘中实时层
+#
+# 工作台要在盘中看的是「此刻」的盘面，而不是昨天收盘后的静态快照。这一层做三件事：
+#   1. session   —— 判定当前处于哪个交易时段，数据是盘中实时还是收盘快照；
+#   2. live      —— 腾讯实时快照（现价 / 分时均价 VWAP / 量比 / 振幅 / 换手 / 行情时间戳）；
+#   3. intraday  —— 用实时价替换（或追加）收盘价序列末端后重算 MA/RSI，
+#                   这就是「盘中均线」：盘中价格一动，均线/RSI 跟着动，
+#                   而不是像收盘口径那样一直卡在昨天的收盘价上。
+# ---------------------------------------------------------------------------
+
+# (起始分钟, 结束分钟, 中文名, phase_key, 是否盘中实时)
+_WB_SESSION_PHASES: tuple[tuple[int, int, str, str, bool], ...] = (
+    (0, 9 * 60 + 15, "盘前", "pre", False),
+    (9 * 60 + 15, 9 * 60 + 25, "集合竞价", "auction", True),
+    (9 * 60 + 25, 9 * 60 + 30, "集合竞价撮合", "auction", True),
+    (9 * 60 + 30, 11 * 60 + 30, "早盘", "morning", True),
+    (11 * 60 + 30, 13 * 60, "午间休市", "lunch", False),
+    (13 * 60, 15 * 60, "午盘", "afternoon", True),
+    (15 * 60, 24 * 60, "盘后", "post", False),
+)
+
+
+def _wb_session(now: datetime | None = None) -> dict:
+    """判定当前处于 A 股哪个时段 —— 工作台据此标注数据是盘中实时还是收盘快照。"""
+    now = now or datetime.now()
+    minutes = now.hour * 60 + now.minute
+    try:
+        from data.trading_calendar import is_trading_day
+        trading_day = bool(is_trading_day(now))
+    except Exception:  # noqa: BLE001
+        trading_day = now.weekday() < 5
+
+    if not trading_day:
+        phase, key, live = "非交易日", "closed", False
+    else:
+        phase, key, live = "盘后", "post", False
+        for lo, hi, name, phase_key, is_live in _WB_SESSION_PHASES:
+            if lo <= minutes < hi:
+                phase, key, live = name, phase_key, is_live
+                break
+
+    return {
+        "phase": phase,
+        "phase_key": key,
+        "is_live": live,
+        # is_intraday：现在是**盘中**吗（集合竞价/早盘/午间休市/午盘）
+        # —— 决定页面能不能用盘中口径。盘前("pre")不算：那时报价还是上一交易日收盘。
+        "is_intraday": key in ("auction", "morning", "lunch", "afternoon"),
+        "is_trading_day": trading_day,
+        "clock": now.strftime("%H:%M:%S"),
+        "date": now.strftime("%Y-%m-%d"),
+        # 前端轮询频率：盘中 10s，盘后/休市 60s（收盘后没必要每秒拉一次）
+        "poll_ms": 10000 if live else 60000,
+        "hint": {
+            "pre": "开盘前：报价为上一交易日收盘价，均线为收盘口径（已隐藏）",
+            "auction": "竞价中：9:25 撮合价即为实时价，均线按盘中口径计算",
+            "morning": "早盘：报价 / 均线 / 成交额榜均为盘中实时",
+            "lunch": "午间休市：盘中最后快照",
+            "afternoon": "午盘：报价 / 均线 / 成交额榜均为盘中实时",
+            "post": "盘后：当日收盘快照，非交易时段不会变动",
+            "closed": "非交易日：显示最近一个交易日的数据",
+        }.get(key, ""),
+    }
+
+
+_wb_live_cache: dict | None = None
+_wb_live_cache_time: float = 0.0
+_WB_LIVE_TTL = 8  # 秒 —— 盘中自选池快照
+
+
+def _wb_live_quotes(codes: list[str]) -> dict[str, dict]:
+    """腾讯实时快照（一次批量请求），返回 {code: 盘中字段}。"""
+    if not codes:
+        return {}
+    global _wb_live_cache, _wb_live_cache_time
+    key = tuple(sorted(codes))
+    now = time.time()
+    if (
+        _wb_live_cache is not None
+        and _wb_live_cache.get("key") == key
+        and now - _wb_live_cache_time < _WB_LIVE_TTL
+    ):
+        return _wb_live_cache["data"]
+    from data.tencent_quotes import fetch_detail
+
+    data = fetch_detail(list(codes))
+    _wb_live_cache = {"key": key, "data": data}
+    _wb_live_cache_time = now
+    return data
+
+
+_wb_intraday_cache: dict | None = None
+_wb_intraday_cache_time: float = 0.0
+_WB_INTRADAY_TTL = 60  # 秒 —— 分时每分钟才走一根，60s 缓存足够
+
+
+def _wb_fetch_minute_series(code: str) -> dict | None:
+    """拉一只票的当日 1 分钟分时（腾讯 minute/query）。
+
+    返回 ``{"date", "prev_close", "rev", "bars"}``，bars 每项：
+      - ``t`` HH:MM
+      - ``p`` 该分钟价格
+      - ``v`` 该分钟成交量（手）—— 腾讯给的是累计量，这里做差分
+      - ``a`` 分时均价 —— 累计额 /(累计量×100)
+
+    ``rev`` 是数据指纹（日期+根数+末根时间/价/量），前端据此判断分时是否真的变了，
+    避免每轮轮询都重建图表。
+    """
+    import requests
+
+    try:
+        r = requests.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+            params={"code": code},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=12,
+        )
+        j = r.json()
+        node = (j.get("data") or {}).get(code) or {}
+        md = node.get("data") or {}
+        rows = md.get("data") or []
+        if not rows:
+            return None
+
+        # 前收盘：qt 数组与 qt.gtimg.cn 同构，v[4] = 昨收
+        prev_close = None
+        qt = node.get("qt") or {}
+        arr = qt.get(code) if isinstance(qt, dict) else None
+        if isinstance(arr, list) and len(arr) > 5:
+            try:
+                prev_close = float(arr[4])
+            except (TypeError, ValueError):
+                prev_close = None
+
+        bars: list[dict] = []
+        prev_cum_vol = 0.0
+        for line in rows:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            hhmm = parts[0]
+            # 只取连续竞价时段：腾讯接口还会返回 15:06~15:30 的盘后固定价格交易段，
+            # 那段不在分时图坐标轴（09:30~15:00）内，保留会把右侧挤成一列。
+            if hhmm > "1500":
+                continue
+            try:
+                px = float(parts[1])
+                cum_vol = float(parts[2])
+                cum_amt = float(parts[3])
+            except ValueError:
+                continue
+            if px <= 0:
+                continue
+            vol = max(0.0, cum_vol - prev_cum_vol)
+            prev_cum_vol = cum_vol
+            avg = cum_amt / (cum_vol * 100) if cum_vol > 0 else px
+            bars.append(
+                {
+                    "t": f"{hhmm[:2]}:{hhmm[2:4]}",
+                    "p": round(px, 3),
+                    "v": int(vol),
+                    "a": round(avg, 3),
+                }
+            )
+        if not bars:
+            return None
+
+        date = md.get("date") or ""
+        last = bars[-1]
+        return {
+            "date": date,
+            "prev_close": prev_close,
+            "bars": bars,
+            "rev": f"{date}|{len(bars)}|{last['t']}|{last['p']}|{last['v']}",
+        }
+    except Exception:
+        return None
+
+
+def _wb_fetch_intraday_series(codes: list[str]) -> dict:
+    """批量拉当日分时（并发），返回 {code: series}。60s 缓存。"""
+    if not codes:
+        return {}
+    global _wb_intraday_cache, _wb_intraday_cache_time
+    key = tuple(sorted(codes))
+    now = time.time()
+    if (
+        _wb_intraday_cache is not None
+        and _wb_intraday_cache.get("key") == key
+        and now - _wb_intraday_cache_time < _WB_INTRADAY_TTL
+    ):
+        return _wb_intraday_cache["data"]
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    out: dict = {}
+    workers = min(6, max(1, len(codes)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_wb_fetch_minute_series, c): c for c in codes}
+        for fut, c in futs.items():
+            try:
+                r = fut.result()
+            except Exception:
+                r = None
+            if r:
+                out[c] = r
+
+    _wb_intraday_cache = {"key": key, "data": out}
+    _wb_intraday_cache_time = now
+    return out
+
+
+def _compute_intraday_indicators(
+    codes: list[str], quotes: dict[str, dict] | None = None
+) -> dict:
+    """盘中口径技术指标（MA5/10/20/60 + RSI14 + 盘中字段）。
+
+    与 ``_compute_indicators_for_codes``（收盘口径）的区别，也是本函数存在的唯一理由：
+      - 收盘口径：MA/RSI 只用 daily_kline 的收盘价 → 盘中价格变化时指标纹丝不动，
+        看到的其实全是「昨天收盘」的信号；
+      - 盘中口径：用实时价替换序列末端的收盘价（今日未入库则追加）再算 →
+        均线与 RSI 随盘中价格实时移动。
+    另外补齐只有盘中才有意义的字段：分时均价 VWAP、量比、振幅、换手、成交额、行情时间戳。
+
+    ⚠️ 拿不到当日实时报价时（盘前 / 盘后 / 非交易日），`basis` 会退化成 ``close``，
+       此时 MA/RSI 就是**收盘定稿的日线指标** —— 属于盘后才有的数据，
+       按盯盘页纪律**不下发**（置 None），前端显示「—」。
+    """
+    out: dict = {}
+    if not codes:
+        return out
+    if quotes is None:
+        quotes = _wb_live_quotes(list(codes))
+    db = _get_db()
+    if db is None:
+        return out
+    try:
+        cur = db.cursor()
+        cols = {r[1] for r in cur.execute("PRAGMA table_info(daily_kline)").fetchall()}
+        date_col = "trade_date" if "trade_date" in cols else "date"
+        today = datetime.now().strftime("%Y%m%d")
+
+        for code in codes:
+            try:
+                cur.execute(
+                    f"SELECT {date_col}, close FROM daily_kline "
+                    f"WHERE code = ? ORDER BY {date_col} DESC LIMIT 80",
+                    (code,),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    continue
+                q = quotes.get(code) or {}
+                price = float(q.get("price") or 0)
+                prev_close = float(q.get("prev_close") or 0)
+                quote_time = str(q.get("quote_time") or "")      # YYYYMMDDHHMMSS
+                quote_date = quote_time[:8]
+                live_today = bool(quote_date) and quote_date == today
+
+                series = [float(r[1]) for r in reversed(rows) if r[1]]
+                last_date = str(rows[0][0])
+                basis = "close"            # 收盘口径（未拿到今日实时价）
+                if price > 0 and live_today:
+                    if last_date == today:
+                        series[-1] = price       # 今日已入库 → 用实时价覆盖收盘价
+                    else:
+                        series.append(price)      # 今日未入库 → 追加实时价
+                    basis = "intraday"
+
+                def _ma(data: list, n: int) -> float | None:
+                    if len(data) < n:
+                        return None
+                    return sum(data[-n:]) / n
+
+                def _rsi(data: list, n: int = 14) -> float | None:
+                    if len(data) < n + 1:
+                        return None
+                    gains, losses = [], []
+                    for i in range(-n, 0):
+                        diff = data[i] - data[i - 1]
+                        gains.append(max(diff, 0))
+                        losses.append(max(-diff, 0))
+                    avg_gain = sum(gains) / n
+                    avg_loss = sum(losses) / n
+                    if avg_loss == 0:
+                        return 100.0
+                    rs = avg_gain / avg_loss
+                    return round(100 - 100 / (1 + rs), 2)
+
+                # 盘中字段
+                amount_wan = float(q.get("amount") or 0)     # 成交额（万元）
+                volume_lot = float(q.get("volume") or 0)     # 成交量（手）
+                vwap = None
+                if amount_wan > 0 and volume_lot > 0:
+                    vwap = round(amount_wan * 1e4 / (volume_lot * 100), 3)
+                high = float(q.get("high") or 0)
+                low = float(q.get("low") or 0)
+                amplitude = (
+                    round((high - low) / prev_close * 100, 2)
+                    if high > 0 and low > 0 and prev_close > 0 else None
+                )
+                price_pos = (
+                    round((price - low) / (high - low) * 100, 1)
+                    if high > low and price > 0 else None
+                )
+                price_vs_vwap = (
+                    round((price / vwap - 1) * 100, 2) if vwap and price else None
+                )
+
+                out[code] = {
+                    "ma5": _ma(series, 5) if basis == "intraday" else None,
+                    "ma10": _ma(series, 10) if basis == "intraday" else None,
+                    "ma20": _ma(series, 20) if basis == "intraday" else None,
+                    "ma60": _ma(series, 60) if basis == "intraday" else None,
+                    "rsi14": _rsi(series) if basis == "intraday" else None,
+                    "basis": basis,                 # intraday=盘中口径 / close=收盘口径
+                    "live": live_today,
+                    "price": price or None,
+                    "prev_close": prev_close or None,
+                    "open": float(q.get("open") or 0) or None,
+                    "high": high or None,
+                    "low": low or None,
+                    "vwap": vwap,
+                    "price_vs_vwap": price_vs_vwap,
+                    "volume_ratio": q.get("volume_ratio") or None,
+                    "amount": amount_wan or None,          # 万元
+                    "turnover": q.get("turnover") or None,  # 换手率 %
+                    "amplitude": amplitude,
+                    "price_pos": price_pos,                # 现价在当日高低区间的位置 %
+                    "quote_time": quote_time,
+                }
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("intraday indicator failed for %s: %s", code, exc)
+                continue
+    finally:
+        db.close()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 工作台聚合接口
+#
+# 设计要点：
+# 1. 一次请求返回工作台所有面板数据，前端无需为每个面板单独轮询（省 7~8 次请求）。
+# 2. 每个子源独立 try/except 降级 —— 任一数据源失败只让该面板显示"暂不可用"，
+#    不影响其余面板返回。单个子源失败会在其 payload 里带 error 字段说明原因。
+# 3. 子源之间做数据复用：自选池代码只取一次，价格/异动/告警共用同一份 codes。
+# 4. **后台常驻刷新**：一次完整聚合要串 7 次东财涨停池接口（东财全局限速 1.5s/次）
+#    + 一次全市场腾讯快照（~3s），冷启动接近 20s。放在请求路径上会让盯盘页面等半天，
+#    所以改成后台守护线程持续刷新，HTTP 接口只读缓存 → 恒定毫秒级返回。
+# 5. **口径纪律**：盯盘页只放"盘中口径"数据。凡是收盘才定稿、盘中拿不到的
+#    日频指标（MA/RSI 收盘口径、已平仓历史等）一律不下发，见各子源注释。
+# ---------------------------------------------------------------------------
+
+
+def _wb_fetch_ladder() -> dict:
+    """昨日涨停梯队 · 今日晋级（盯盘口径）。
+
+    ⚠️ 为什么不能直接用 `analysis.vibe.live_emotion.ladder_live()`：
+       它按「今天」取池，而东财涨停池对**非交易日**的请求返回的是**最近交易日的池**
+       （实测请求 20261219 拿到 20261218 的 50 家）。于是非交易日就成了
+       「昨日池 vs 同一池」自比 → 晋级率恒 100%、炸板恒 0、中位涨幅恒 10.01%，
+       全是假信号（曾直接摆在盯盘页上）。
+       这里先把**目标交易日 T** 解析出来，再用 T-1 的池比 T 的池。
+
+    返回里带 `target_date` / `prev_date` / `is_today` / `basis`，
+    前端据此显示"这是今天的盘中"还是"这是上一场的收盘定稿"。
+    """
+    import statistics
+
+    target, target_pool = _wb_resolve_session_pool()
+    if not target:
+        return {"available": False, "reason": "取不到涨停池"}
+    prev_day = _wb_prev_trade_day(target)
+    if not prev_day:
+        return {"available": False, "reason": "取不到上一交易日"}
+    prev_pool = _em_zt_pool("getTopicZTPool", prev_day.strftime("%Y%m%d"), "fbt:asc")
+    if not prev_pool:
+        return {"available": False, "target_date": target.strftime("%Y-%m-%d"),
+                "prev_date": prev_day.strftime("%Y-%m-%d"),
+                "reason": "上一交易日无涨停池（东财仅保留约一个月）"}
+    zb_pool = _em_zt_pool("getTopicZBPool", target.strftime("%Y%m%d"), "fbt:asc")
+    zt_codes = {str(p.get("c")) for p in target_pool}
+    zb_codes = {str(p.get("c")) for p in zb_pool}
+
+    from analysis.vibe.emotion_metrics import batch_pct
+
+    pcts = batch_pct([str(p.get("c")) for p in prev_pool])
+
+    stocks: list[dict] = []
+    for p in prev_pool:
+        raw = str(p.get("c") or "")
+        try:
+            boards = int(p.get("lbc") or 1)
+        except (TypeError, ValueError):
+            boards = 1
+        if raw in zt_codes:
+            status = "promoted"
+        elif raw in zb_codes:
+            status = "broken"
+        else:
+            status = "pending"
+        pct = pcts.get(raw[-6:])
+        stocks.append({
+            "code": raw[-6:],
+            "name": str(p.get("n") or ""),
+            "sector": str(p.get("hybk") or ""),
+            "boards": boards,
+            "pct": round(pct, 2) if pct is not None else None,
+            "status": status,
+        })
+
+    by_board: dict[int, list[dict]] = {}
+    for s in stocks:
+        by_board.setdefault(s["boards"], []).append(s)
+    ladder = [
+        {
+            "boards": b,
+            "count": len(by_board[b]),
+            "stocks": sorted(
+                by_board[b],
+                key=lambda x: -(x["pct"] if x["pct"] is not None else -999.0),
+            ),
+        }
+        for b in sorted(by_board, reverse=True)
+    ]
+
+    pcts_ok = [s["pct"] for s in stocks if s["pct"] is not None]
+    promoted = sum(1 for s in stocks if s["status"] == "promoted")
+    broken = sum(1 for s in stocks if s["status"] == "broken")
+    is_today = target == datetime.now().date()
+    return {
+        "available": True,
+        "date": target.strftime("%Y-%m-%d"),
+        "target_date": target.strftime("%Y-%m-%d"),
+        "prev_date": prev_day.strftime("%Y-%m-%d"),
+        "as_of": datetime.now().strftime("%H:%M"),
+        "is_today": is_today,
+        "basis": "intraday" if is_today else "close",
+        "summary": {
+            "n_prev": len(stocks),
+            "promoted": promoted,
+            "broken": broken,
+            "promotion_rate": round(promoted / len(stocks), 4) if stocks else None,
+            "median_pct": round(statistics.median(pcts_ok), 2) if pcts_ok else None,
+            "coverage": len(pcts_ok),
+        },
+        "ladder": ladder,
+    }
+
+
+_WORKBENCH_TTL = 10  # 秒（HTTP 层的"新鲜度"标记）
+_workbench_cache: dict | None = None
+_workbench_cache_time: float = 0.0
+_workbench_refresh_flag = threading.Event()
+_workbench_refresher: threading.Thread | None = None
+_workbench_refresher_lock = threading.Lock()
+
+
+def _wb_section(fn, *args, **kwargs) -> dict:
+    """跑一个子源，统一封装成 {"ok": True, "data": ...} / {"ok": False, "error": ...}。
+
+    绝不让异常冒泡 —— 任一数据源失败只让该面板显示"暂不可用"，其余面板照常返回。
+    """
+    try:
+        data = fn(*args, **kwargs)
+        if isinstance(data, dict) and data.get("ok") is False:
+            # 子源自身已表明失败（如 available=False），保留其错误信息
+            err = data.get("error") or data.get("reason") or data.get("detail") or "数据源不可用"
+            return {"ok": False, "error": str(err)[:200], "data": data}
+        return {"ok": True, "data": data}
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("workbench section failed: %s: %s", getattr(fn, "__name__", fn), exc)
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}", "data": None}
+
+
+def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> dict:
+    """组装工作台 payload（真正干活的函数，由后台刷新线程调用）。"""
+    global _workbench_cache, _workbench_cache_time
+    session = _wb_session()
+
+    # ---- 1. 自选池：取一次，后续异动/告警共用 codes ----
+    pool_raw = _wb_section(_wb_fetch_pool)
+    pool_payload = pool_raw.get("data") if pool_raw.get("ok") else None
+    positions = (pool_payload or {}).get("positions") or []
+    # ⚠️ `history`（已平仓历史：买入日/卖出日/盈亏）是**事后复盘数据**，
+    #    盯盘页用不上，按纪律剔除。
+    if isinstance(pool_payload, dict):
+        pool_payload.pop("history", None)
+    watch_codes = [
+        str(p.get("code"))
+        for p in positions
+        if isinstance(p, dict) and p.get("code")
+        and p.get("category") in ("holding", "observation")
+    ]
+
+    # ---- 2. 盘中实时快照（自选池），均线/告警/持仓卡共用同一份报价 ----
+    live_quotes = _wb_live_quotes(list(watch_codes))
+    if pool_payload and isinstance(pool_payload.get("positions"), list):
+        for p in pool_payload["positions"]:
+            q = live_quotes.get(str(p.get("code"))) or {}
+            if not q:
+                continue
+            price = float(q.get("price") or 0)
+            prev = float(q.get("prev_close") or 0)
+            p["price"] = price or p.get("price")
+            p["prev_close"] = prev or p.get("prev_close")
+            p["pct"] = round((price / prev - 1) * 100, 2) if price and prev else p.get("pct")
+            p["quote_time"] = q.get("quote_time") or ""
+            p["vwap"] = (
+                round(float(q.get("amount") or 0) * 1e4 / (float(q.get("volume") or 0) * 100), 3)
+                if q.get("amount") and q.get("volume") else None
+            )
+            p["volume_ratio"] = q.get("volume_ratio") or None
+            p["amount"] = q.get("amount") or None
+            p["turnover"] = q.get("turnover") or None
+            p["high"] = q.get("high") or None
+            p["low"] = q.get("low") or None
+            p["open"] = q.get("open") or None
+        pool_payload["quotes_as_of"] = session["clock"]
+
+    # ---- 3. 情绪：恐惧贪婪（收盘口径）+ 盘中宽度（实时涨跌家数）----
+    def _fetch_sentiment():
+        # 只取盘中宽度（实时涨跌家数）；AFGI 属收盘口径，不进盯盘工作台
+        snap = _market_snapshot(limit=1)
+        return {
+            "intraday": {
+                "up": snap["up"], "down": snap["down"], "flat": snap["flat"],
+                "limit_up": snap["limit_up"], "limit_down": snap["limit_down"],
+                "total": snap["total"],
+                "as_of": snap.get("as_of"),
+                "quote_time": snap.get("quote_time"),
+            },
+        }
+
+    # ---- 4. 实时成交额榜（按当日累计成交额，盘中即此刻的榜）----
+    def _fetch_volume_rank():
+        snap = _market_snapshot(limit=max(limit_stocks, 12))
+        industry_map = _wb_industry_map()
+        stocks = []
+        for s in snap.get("top_amount") or []:
+            amount_wan = float(s.get("amount") or 0)
+            stocks.append({
+                "code": s.get("code"), "name": s.get("name"),
+                "price": s.get("price"), "pct": s.get("pct"),
+                "amount": amount_wan * 1e4,                 # 元
+                "amount_yi": round(amount_wan / 1e4, 2),    # 亿元
+                "industry": industry_map.get(s.get("code"), ""),
+            })
+        return {
+            "stocks": stocks,
+            "as_of": snap.get("as_of"),
+            "quote_time": snap.get("quote_time"),
+            "source": "tencent-live",
+        }
+
+    # ---- 5. 技术告警流：只下发监控池内个股 ----
+    def _fetch_alerts():
+        from analysis.tech_pool import resolve_pool
+        pool_codes, _src = resolve_pool()
+        allowed = set(pool_codes)
+        p = _PAPER_DIR / "tech_watch_alerts.json"
+        data = _read_json(p)
+        raw = data.get("alerts", []) if isinstance(data, dict) else []
+        if not isinstance(raw, list):
+            raw = []
+        # 做T事件信号写独立文件，一并合并供前端统一消费
+        tp = _PAPER_DIR / "t0_signal_alerts.json"
+        td = _read_json(tp)
+        t_raw = td.get("alerts", []) if isinstance(td, dict) else []
+        if not isinstance(t_raw, list):
+            t_raw = []
+        # 卖点信号（sell_watch）：承接失效 / 冲高回落等，也属于盯盘技术指标
+        sp = _PAPER_DIR / "sell_watch_alerts.json"
+        sd = _read_json(sp)
+        s_raw = sd.get("alerts", []) if isinstance(sd, dict) else []
+        if not isinstance(s_raw, list):
+            s_raw = []
+        merged = list(raw) + list(t_raw) + list(s_raw)
+        if allowed:
+            merged = [a for a in merged if _alert_code(a) in allowed]
+        merged.sort(key=lambda a: str(a.get("ts") or ""), reverse=True)
+        # 统计用全量（不截断），返回给前端的按个股均匀采样
+        stats = _wb_alert_stats(merged, positions)
+        latest_ts = merged[0].get("ts") if merged else None
+        return {
+            "alerts": _wb_sample_alerts_by_code(merged, limit_alerts),
+            "stats": stats,
+            "latest_ts": latest_ts,
+            "fresh": _wb_alert_freshness(latest_ts),
+        }
+
+    # ---- 6. 异动：限定自选池 codes，避免全市场扫描 ----
+    def _fetch_movers():
+        from analysis.vibe import movers as movers_mod
+        if not watch_codes:
+            return {"alerts": [], "reason": "自选池为空"}
+        return movers_mod.scan(codes=list(watch_codes), threshold=1.5)
+
+    # ---- 6.5 盘中口径技术指标（实时价算 MA/RSI + VWAP/量比/振幅/换手）----
+    def _fetch_indicators():
+        return _compute_intraday_indicators(list(watch_codes), live_quotes)
+
+    # ---- 6.6 当日分时（持仓 + 观察池），给持仓卡画分时图/分时量 ----
+    def _fetch_intraday():
+        return _wb_fetch_intraday_series(list(watch_codes))
+
+    # ---- 7. 攻击方向 / 梯队 / 情绪 / 指数 ----
+    def _fetch_attack():
+        from data.attack_direction import fetch_attack_direction
+        d = fetch_attack_direction()
+        # qdate 是东财涨停池的真实日期（板块进攻顺序按首封时间排序，必须挂对日期）
+        qd = str(d.get("qdate") or "")
+        if len(qd) == 8:
+            d["date"] = f"{qd[:4]}-{qd[4:6]}-{qd[6:]}"
+        return d
+
+    def _fetch_ladder():
+        return _wb_fetch_ladder()
+
+    def _fetch_emotion():
+        # 盘中 20s 缓存：封板率/炸板率必须跟得上盘面，5 分钟的默认缓存太钝
+        return get_short_term_emotion(max_age=20 if session.get("is_live") else 300)
+
+    def _fetch_indices():
+        return {"indices": get_market_indices()}
+
+    payload = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "session": session,
+        "watch_codes": watch_codes,
+        "pool": pool_raw,
+        "indices": _wb_section(_fetch_indices),
+        "emotion": _wb_section(_fetch_emotion),
+        "ladder": _wb_section(_fetch_ladder),
+        "movers": _wb_section(_fetch_movers),
+        "attack": _wb_section(_fetch_attack),
+        "alerts": _wb_section(_fetch_alerts),
+        "indicators": _wb_section(_fetch_indicators),
+        "intraday": _wb_section(_fetch_intraday),
+        "volume_rank": _wb_section(_fetch_volume_rank),
+        "sentiment": _wb_section(_fetch_sentiment),
+    }
+
+    # ---- 数据日期 / 口径：告诉前端"这些数字是哪一场的" ----
+    ladder_data = payload["ladder"].get("data") or {}
+    emotion_data = payload["emotion"].get("data") or {}
+    data_date = (
+        ladder_data.get("target_date")
+        or emotion_data.get("date")
+        or session.get("date")
+    )
+    payload["data_date"] = data_date
+    # intraday = 这一场还没收盘（数据随盘变化）；close = 已收盘定稿
+    payload["data_basis"] = (
+        "intraday"
+        if (ladder_data.get("is_today") or emotion_data.get("is_today"))
+        else "close"
+    )
+    _workbench_cache = payload
+    _workbench_cache_time = time.time()
+    return payload
+
+
+def _workbench_refresher_loop() -> None:
+    """后台刷新线程：持续把工作台数据刷成最新，HTTP 接口只读缓存。
+
+    节奏：盘中 30s 一轮（东财限速下，单轮本身就要 ~15s），盘后 180s 一轮。
+    """
+    while True:
+        try:
+            session = _wb_session()
+            interval = 30 if session.get("is_live") else 180
+            _build_workbench_payload()
+            _workbench_refresh_flag.wait(timeout=interval)
+            _workbench_refresh_flag.clear()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("workbench refresher failed: %s", exc)
+            time.sleep(30)
+
+
+def _ensure_workbench_refresher() -> None:
+    """确保后台刷新线程已启动（幂等）。"""
+    global _workbench_refresher
+    with _workbench_refresher_lock:
+        if _workbench_refresher is not None and _workbench_refresher.is_alive():
+            return
+        t = threading.Thread(
+            target=_workbench_refresher_loop, name="workbench-refresher", daemon=True
+        )
+        t.start()
+        _workbench_refresher = t
+        _log.info("workbench refresher started")
+
+
+@router.get("/workbench")
+def get_workbench(limit_alerts: int = 40, limit_stocks: int = 12, refresh: bool = False) -> dict:
+    """盯盘+决策一体工作台：一次返回所有面板数据（盘中实时口径）。
+
+    面板：
+      - session     当前交易时段（盘中实时 / 收盘快照）+ 行情时间戳
+      - indices     大盘指数实时涨跌
+      - emotion     大盘短线情绪（连板梯队/炸板率/涨跌停家数）
+      - ladder      昨日涨停梯队 · 今日晋级/炸板状态
+      - movers      盘中异动（3 分钟 ±1.5% / 封板开板）
+      - attack      板块进攻顺序（东财涨停池按行业聚合）
+      - alerts      技术指标告警流（监控池）
+      - pool        自选池分组 + 实时报价
+      - indicators  盘中口径技术指标（实时价算 MA/RSI + VWAP/量比/振幅/换手）
+      - volume_rank 实时成交额榜 TOP N（按当日累计成交额）
+      - sentiment   盘中宽度（实时涨跌家数/涨跌停）
+
+    数据由后台刷新线程常驻更新，本接口只读缓存 → 毫秒级返回。
+    refresh=1 立刻触发一次后台重刷（不必等下一轮），并返回当前缓存。
+    """
+    global _workbench_cache, _workbench_cache_time
+    _ensure_workbench_refresher()
+
+    if refresh:
+        _workbench_refresh_flag.set()
+
+    if _workbench_cache is None:
+        # 冷启动：后台线程还没跑出第一轮，这里同步构建一次（前端显示加载中）
+        payload = _build_workbench_payload(limit_alerts, limit_stocks)
+        return _ok(**payload, cached=False, age_seconds=0)
+
+    age = round(time.time() - _workbench_cache_time, 1)
+    return _ok(**_workbench_cache, cached=True, age_seconds=age)
+
+
+def _wb_fetch_pool() -> dict:
+    """自选池（供 workbench 聚合使用）。"""
+    from analysis.vibe import watchlist_tools
+    return watchlist_tools.pool_summary()
+
+
 def register_trading_tools_routes(app, require_auth=None):
     """Register trading tools routes on the FastAPI app."""
     dependencies = []
@@ -8510,4 +9585,10 @@ def register_trading_tools_routes(app, require_auth=None):
                 route.dependencies = dependencies
 
     app.include_router(router)
+
+    # 后台常驻刷新工作台：让盯盘页面永远读到接近实时的数据，且不阻塞 HTTP 请求
+    try:
+        _ensure_workbench_refresher()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("failed to start workbench refresher: %s", exc)
  

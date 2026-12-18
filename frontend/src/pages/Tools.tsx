@@ -1,7 +1,14 @@
 import { Link } from "react-router-dom";
-import { Wallet, Search, Star, Calculator, BookOpen, Brain, TrendingUp, Newspaper, BarChart3, LineChart, Layers, DollarSign, Gauge, Network, Crosshair, Eye, Flame, Activity, Filter } from "lucide-react";
+import { Wallet, Search, Star, Calculator, BookOpen, Brain, TrendingUp, Newspaper, BarChart3, LineChart, Layers, DollarSign, Gauge, Network, Crosshair, Eye, Flame, Activity, Filter, LayoutDashboard } from "lucide-react";
 
 const TOOLS = [
+  {
+    to: "/workbench",
+    icon: LayoutDashboard,
+    title: "盯盘工作台",
+    desc: "大盘情绪/持仓/梯队/进攻方向/异动/告警 一屏同屏，15 秒自动刷新",
+    color: "text-primary",
+  },
   {
     to: "/short-term-flow",
     icon: Crosshair,
