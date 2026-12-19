@@ -11,9 +11,9 @@ import {
 import {
   SortableContext,
   arrayMove,
+  rectSortingStrategy,
   sortableKeyboardCoordinates,
   useSortable,
-  verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
@@ -22,6 +22,7 @@ import {
   Eye,
   EyeOff,
   GripVertical,
+  Maximize2,
   RotateCcw,
   SlidersHorizontal,
 } from "lucide-react";
@@ -34,7 +35,10 @@ import { cn } from "@/lib/utils";
 // `order` 决定视觉顺序。dnd-kit 的 items 数组 = order，二者始终一致，
 // 因此 rect 碰撞检测与让路动画都按视觉顺序正确工作。拖拽带平滑过渡、
 // 支持触屏与键盘；手柄单独绑定 listeners，不干扰面板内部交互。
-// 顺序 / 显隐存 localStorage，刷新后保持。
+// 顺序 / 显隐 / 宽度存 localStorage，刷新后保持。
+//
+// 宽度档位：12=通栏 6=半宽 8=三分之二 4=三分之一。外层 flex-wrap，
+// 相邻模块宽度相加不超过 12 时自动并排 —— 缩短一个模块即可腾出位置放别的。
 //
 // 新增模块：JSX 加一个 <ModuleSection id="新id">…</ModuleSection>，
 // 并在 MODULE_TITLES / DEFAULT_MODULE_IDS 登记即可 —— useModuleLayout
@@ -43,13 +47,32 @@ import { cn } from "@/lib/utils";
 
 const STORAGE_KEY = "wb.moduleLayout.v1";
 
+/** 宽度档位：12=通栏 6=半宽 8=2/3 4=1/3 */
+export const MODULE_WIDTHS = [12, 6, 8, 4] as const;
+export const WIDTH_LABEL: Record<number, string> = { 12: "全", 6: "½", 8: "⅔", 4: "⅓" };
+const DEFAULT_WIDTHS: Record<string, number> = {
+  holdings: 6,
+  tech: 6,
+  ladder: 12,
+  watchlist: 12,
+  changes: 12,
+  gainers: 12,
+  intraday: 12,
+};
+const WIDTH_CLASS: Record<number, string> = {
+  12: "w-full",
+  6: "w-full xl:w-[calc(50%_-_0.375rem)]",
+  8: "w-full xl:w-[calc(66.6667%_-_0.375rem)]",
+  4: "w-full xl:w-[calc(33.3333%_-_0.375rem)]",
+};
+
 export interface ModuleLayout {
   order: string[];
   hidden: string[];
+  widths: Record<string, number>;
 }
 
 export const DEFAULT_MODULE_IDS = [
-  "overview",
   "holdings",
   "tech",
   "ladder",
@@ -60,7 +83,6 @@ export const DEFAULT_MODULE_IDS = [
 ] as const;
 
 export const MODULE_TITLES: Record<string, string> = {
-  overview: "总览 / 次级指标",
   holdings: "我的持仓",
   tech: "技术指标监控",
   ladder: "涨停梯队 / 板块进攻",
@@ -71,7 +93,7 @@ export const MODULE_TITLES: Record<string, string> = {
 };
 
 function defaultLayout(): ModuleLayout {
-  return { order: [...DEFAULT_MODULE_IDS], hidden: [] };
+  return { order: [...DEFAULT_MODULE_IDS], hidden: [], widths: { ...DEFAULT_WIDTHS } };
 }
 
 function loadLayout(): ModuleLayout {
@@ -88,7 +110,14 @@ function loadLayout(): ModuleLayout {
     const hidden = (Array.isArray(parsed.hidden) ? parsed.hidden : []).filter(
       (id): id is string => typeof id === "string" && valid.has(id),
     );
-    return { order, hidden };
+    const widths: Record<string, number> = { ...DEFAULT_WIDTHS };
+    if (parsed.widths && typeof parsed.widths === "object") {
+      for (const id of DEFAULT_MODULE_IDS) {
+        const w = parsed.widths[id];
+        if (typeof w === "number" && (MODULE_WIDTHS as readonly number[]).includes(w)) widths[id] = w;
+      }
+    }
+    return { order, hidden, widths };
   } catch {
     return defaultLayout();
   }
@@ -134,9 +163,18 @@ export function useModuleLayout() {
     }));
   };
 
+  const cycleWidth = (id: string) => {
+    setLayout((l) => {
+      const cur = l.widths[id] ?? 12;
+      const idx = MODULE_WIDTHS.indexOf(cur as (typeof MODULE_WIDTHS)[number]);
+      const next = MODULE_WIDTHS[(idx + 1) % MODULE_WIDTHS.length];
+      return { ...l, widths: { ...l.widths, [id]: next } };
+    });
+  };
+
   const reset = () => setLayout(defaultLayout());
 
-  return { layout, editing, setEditing, move, moveBy, toggleHidden, reset };
+  return { layout, editing, setEditing, move, moveBy, toggleHidden, cycleWidth, reset };
 }
 
 export type ModuleLayoutApi = ReturnType<typeof useModuleLayout>;
@@ -164,14 +202,14 @@ export function ModuleDndContext({
       collisionDetection={closestCenter}
       onDragEnd={handleDragEnd}
     >
-      <SortableContext items={api.layout.order} strategy={verticalListSortingStrategy}>
+      <SortableContext items={api.layout.order} strategy={rectSortingStrategy}>
         {children}
       </SortableContext>
     </DndContext>
   );
 }
 
-/** 拖拽壳：编辑模式显示手柄/上移/下移/隐藏；隐藏块在编辑模式显示占位可恢复。 */
+/** 拖拽壳：编辑模式显示手柄/上移/下移/改宽度/隐藏；隐藏块在编辑模式显示占位可恢复。 */
 export function ModuleSection({
   id,
   api,
@@ -181,9 +219,10 @@ export function ModuleSection({
   api: ModuleLayoutApi;
   children: ReactNode;
 }) {
-  const { layout, editing, moveBy, toggleHidden } = api;
+  const { layout, editing, moveBy, toggleHidden, cycleWidth } = api;
   const order = layout.order.indexOf(id);
   const hidden = layout.hidden.includes(id);
+  const width = layout.widths[id] ?? 12;
   const title = MODULE_TITLES[id] ?? id;
 
   const {
@@ -211,7 +250,8 @@ export function ModuleSection({
       style={style}
       data-module={id}
       className={cn(
-        "relative",
+        "relative min-w-0",
+        WIDTH_CLASS[width] ?? WIDTH_CLASS[12],
         isDragging && "shadow-xl rounded-lg ring-2 ring-amber-400 bg-card",
         editing && !isDragging && "rounded-lg outline outline-1 outline-dashed outline-amber-400/70",
       )}
@@ -227,8 +267,17 @@ export function ModuleSection({
           >
             <GripVertical className="h-4 w-4" />
           </span>
-          <span className="font-semibold">{title}</span>
+          <span className="font-semibold truncate">{title}</span>
           <span className="ml-auto flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => cycleWidth(id)}
+              title="切换卡片宽度（全 / 半 / 三分之二 / 三分之一）"
+              className="rounded p-1 hover:bg-amber-100 inline-flex items-center gap-0.5"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span className="font-mono text-[10px] w-3 text-center">{WIDTH_LABEL[width]}</span>
+            </button>
             <button
               type="button"
               onClick={() => moveBy(id, -1)}
@@ -314,7 +363,7 @@ export function LayoutToolbar({ api }: { api: ModuleLayoutApi }) {
             ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
             : "bg-card hover:bg-muted",
         )}
-        title="拖动排序 / 显示隐藏模块"
+        title="拖动排序 / 改宽度 / 显示隐藏模块"
       >
         <SlidersHorizontal className="h-3.5 w-3.5" />
         {editing ? "退出编辑" : "布局"}

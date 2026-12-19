@@ -42,7 +42,37 @@ export function Layout() {
 
   useEffect(() => {
     localStorage.setItem("qa-sidebar", collapsed ? "collapsed" : "expanded");
+    window.dispatchEvent(new CustomEvent("workbench:sidebar-state", { detail: collapsed }));
   }, [collapsed]);
+
+  // 进入盯盘工作台时自动收起侧边栏，把横向空间让给看板；
+  // 离开后恢复用户原来的展开状态（本次会话内记忆）。
+  const sidebarBeforeWorkbench = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (pathname.startsWith("/workbench")) {
+      if (sidebarBeforeWorkbench.current === null) {
+        sidebarBeforeWorkbench.current = collapsed;
+        if (!collapsed) setCollapsed(true);
+      }
+    } else if (sidebarBeforeWorkbench.current !== null) {
+      setCollapsed(sidebarBeforeWorkbench.current);
+      sidebarBeforeWorkbench.current = null;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathname]);
+
+  // 工作台状态条的一键展开/收起按钮通过此事件切换。
+  useEffect(() => {
+    const onToggle = () => {
+      setCollapsed((c) => {
+        // 手动切换后，更新“进入工作台前”的基准，避免离开时被还原覆盖
+        if (sidebarBeforeWorkbench.current !== null) sidebarBeforeWorkbench.current = !c;
+        return !c;
+      });
+    };
+    window.addEventListener("workbench:toggle-sidebar", onToggle);
+    return () => window.removeEventListener("workbench:toggle-sidebar", onToggle);
+  }, []);
 
   const loadSessions = () => {
     api.listSessions()

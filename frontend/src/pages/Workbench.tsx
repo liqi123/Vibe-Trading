@@ -9,9 +9,12 @@ import {
   ChevronRight,
   Crosshair,
   Flame,
-  Gauge,
   Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Radar,
   RefreshCw,
   Rocket,
@@ -565,16 +568,6 @@ const CHANGE_GROUPS: { group: string; kinds: string[] }[] = [
   { group: "位置高低", kinds: ["60日新高", "60日新低", "60日大幅上涨", "60日大幅下跌"] },
 ];
 
-/** 标签 → 展示顺序（按热度从高到低）。 */
-const CHANGE_KIND_ORDER = [
-  "大笔买入", "大笔卖出", "有大买盘", "有大卖盘",
-  "火箭发射", "快速反弹", "高台跳水", "加速下跌",
-  "封涨停板", "打开涨停板", "封跌停板", "打开跌停板",
-  "竞价上涨", "竞价下跌",
-  "向上缺口", "向下缺口", "高开5日线", "低开5日线",
-  "60日新高", "60日新低", "60日大幅上涨", "60日大幅下跌",
-];
-
 /** 异动信息字段的展示格式：把原始 info 转成「数量 5301万股 / 成交额 1518万」。 */
 function fmtChangeInfo(e: ChangeEvent): string {
   const i = e.info || {};
@@ -614,19 +607,15 @@ function ChangesPanel({
   error?: string;
   isLive?: boolean;
 }) {
-  const [activeKind, setActiveKind] = useState<string>("全部");
   const kinds = data?.kinds || {};
   const events = data?.events || [];
-
-  // 标签按钮：只显示有命中的标签，按热度排序
-  const activeKinds = CHANGE_KIND_ORDER.filter((k) => (kinds[k] || 0) > 0);
-  const shown = activeKind === "全部" ? events : events.filter((e) => e.kind === activeKind);
+  const shown = events;
 
   return (
     <Panel
       title="全市场盘口异动"
       icon={Radar}
-      hint={`东财官方 22 类标签 · ${data?.date ?? ""}`}
+      hint={`按时间倒序 · ${data?.date ?? ""}`}
       className="xl:col-span-12"
       action={
         <>
@@ -648,49 +637,6 @@ function ChangesPanel({
         </div>
       ) : (
         <div>
-          {/* 标签筛选条 */}
-          <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-2 border-b bg-muted/20">
-            <button
-              type="button"
-              onClick={() => setActiveKind("全部")}
-              title="全部已加载异动"
-              className={cn(
-                "text-[10.5px] font-semibold px-2 py-0.5 rounded-full border transition-colors",
-                activeKind === "全部"
-                  ? "bg-primary text-primary-foreground border-primary"
-                  : "bg-card text-muted-foreground border-border hover:bg-muted",
-              )}
-            >
-              全部 {events.length}
-            </button>
-            {activeKinds.map((k) => {
-              const loaded = events.filter((e) => e.kind === k).length;
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => setActiveKind(k)}
-                  title={
-                    loaded < (kinds[k] || 0)
-                      ? `全市场 ${kinds[k]} 条，已加载最近 ${loaded} 条`
-                      : `${kinds[k]} 条`
-                  }
-                  className={cn(
-                    "text-[10.5px] font-semibold px-2 py-0.5 rounded-full border transition-colors tabular-nums",
-                    activeKind === k
-                      ? "bg-primary text-primary-foreground border-primary"
-                      : "bg-card text-muted-foreground border-border hover:bg-muted",
-                  )}
-                >
-                  {k} {kinds[k]}
-                  {loaded < (kinds[k] || 0) && (
-                    <span className="ml-1 opacity-60">·{loaded}</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
           {/* 分组统计条 */}
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 px-3.5 py-2 border-b bg-muted/10">
             {CHANGE_GROUPS.map((g) => {
@@ -700,9 +646,6 @@ function ChangesPanel({
                 <div key={g.group} className="rounded border border-border bg-card px-2 py-1.5 min-w-0">
                   <div className="text-[9.5px] text-muted-foreground truncate">{g.group}</div>
                   <div className="text-[12px] font-semibold tabular-nums">{sum}</div>
-                  <div className="text-[9px] text-muted-foreground/70 truncate">
-                    {hit.length ? hit.join(" ") : "—"}
-                  </div>
                 </div>
               );
             })}
@@ -710,12 +653,9 @@ function ChangesPanel({
 
           {/* 事件流 */}
           <div className="flex items-center gap-2 px-3.5 py-1.5 border-b bg-muted/10">
-            <span className="text-[10.5px] font-semibold">
-              {activeKind === "全部" ? "全部异动" : activeKind}
-            </span>
+            <span className="text-[10.5px] font-semibold">全部异动</span>
             <span className="text-[10px] text-muted-foreground tabular-nums">
               显示 {Math.min(shown.length, 120)} / 已加载 {shown.length}
-              {activeKind !== "全部" && ` · 全市场 ${kinds[activeKind] ?? 0}`}
             </span>
             <span className="ml-auto text-[9.5px] text-muted-foreground/70 truncate">
               {data?.date} · {data?.is_today ? "当日盘中" : "收盘定稿"}
@@ -1163,8 +1103,24 @@ export function Workbench() {
   const [err, setErr] = useState("");
   const [lastAt, setLastAt] = useState("");
   const [openAlert, setOpenAlert] = useState<string | null>(null);
-  /** 折叠的持仓代码集合（默认全部展开） */
+  const [oneScreen, setOneScreen] = useState(
+    () => localStorage.getItem("wb-one-screen") !== "off",
+  );
+  useEffect(() => {
+    localStorage.setItem("wb-one-screen", oneScreen ? "on" : "off");
+  }, [oneScreen]);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem("qa-sidebar") === "collapsed",
+  );
+  useEffect(() => {
+    const onState = (e: Event) =>
+      setSidebarCollapsed((e as CustomEvent<boolean>).detail);
+    window.addEventListener("workbench:sidebar-state", onState);
+    return () => window.removeEventListener("workbench:sidebar-state", onState);
+  }, []);
+  /** 折叠的持仓代码集合（默认全部折叠；新增持仓自动折叠，手动展开状态本次会话内保留） */
   const [collapsedCodes, setCollapsedCodes] = useState<Set<string>>(new Set());
+  const seenHoldingCodesRef = useRef<Set<string>>(new Set());
   const inFlight = useRef(false);
   // 轮询频率由后端按交易时段给：盘中 10s，盘后 60s
   const pollMs = useRef(POLL_MS);
@@ -1242,33 +1198,50 @@ export function Workbench() {
     [pool],
   );
 
-  /** 告警按个股分组（持仓优先），每组取最新 6 条。 */
-  const alertGroups = useMemo(() => {
-    const byCode = new Map<string, Alert[]>();
-    for (const a of alerts) {
-      if (!a.code) continue;
-      const list = byCode.get(a.code) ?? [];
-      list.push(a);
-      byCode.set(a.code, list);
-    }
-    const order = [...holdings.map((h) => h.code), ...observations.map((o) => o.code)];
-    const groups: { code: string; name: string; rows: Alert[]; highs: number }[] = [];
-    for (const code of order) {
-      const rows = (byCode.get(code) ?? []).slice(0, 6);
-      if (!rows.length) continue;
-      const nm =
-        holdings.find((h) => h.code === code)?.name ??
-        observations.find((o) => o.code === code)?.name ??
-        code;
-      groups.push({
-        code,
-        name: nm,
-        rows,
-        highs: rows.filter((r) => r.level === "high").length,
-      });
-    }
-    return groups;
+  // 持仓默认折叠：首次见到某只票时加入折叠集合；用户手动展开后不会被轮询重置，
+  // 只有新出现的持仓才折叠。这样既能一屏看全，又能点开细看某只。
+  useEffect(() => {
+    setCollapsedCodes((prev) => {
+      let next = prev;
+      for (const h of holdings) {
+        if (!seenHoldingCodesRef.current.has(h.code)) {
+          seenHoldingCodesRef.current.add(h.code);
+          if (!next.has(h.code)) {
+            next = new Set(next);
+            next.add(h.code);
+          }
+        }
+      }
+      return next;
+    });
+  }, [holdings]);
+
+  /** 技术信号流：全部告警按时间倒序拉平，每条带个股名（不再按个股分栏）。 */
+  const signalFeed = useMemo(() => {
+    const nameOf = (code?: string) =>
+      (code ? holdings.find((h) => h.code === code)?.name : undefined) ??
+      (code ? observations.find((o) => o.code === code)?.name : undefined) ??
+      code ??
+      "—";
+    return alerts
+      .map((a) => ({ ...a, stockName: nameOf(a.code) }))
+      .sort((x, y) => String(y.ts ?? "").localeCompare(String(x.ts ?? "")));
   }, [alerts, holdings, observations]);
+
+  /** 轮动：最多 5 条一页，每 6 秒翻到下一页；告警量变化时回到第一页。 */
+  const FEED_PAGE_SIZE = 5;
+  const feedPages = Math.max(1, Math.ceil(signalFeed.length / FEED_PAGE_SIZE));
+  const [feedPage, setFeedPage] = useState(0);
+  useEffect(() => setFeedPage(0), [signalFeed.length]);
+  useEffect(() => {
+    if (feedPages <= 1) return;
+    const id = window.setInterval(() => setFeedPage((p) => (p + 1) % feedPages), 6000);
+    return () => window.clearInterval(id);
+  }, [feedPages]);
+  const visibleSignals = useMemo(
+    () => signalFeed.slice(feedPage * FEED_PAGE_SIZE, (feedPage + 1) * FEED_PAGE_SIZE),
+    [signalFeed, feedPage],
+  );
 
   /** 组合汇总（等权）。 */
   const summary = useMemo(() => {
@@ -1321,9 +1294,9 @@ export function Workbench() {
   const heroCount = emotion?.zt_count ?? "—";
 
   return (
-    <div className="p-3.5 flex flex-col gap-3">
+    <div className={cn("p-3.5 flex flex-col gap-3", oneScreen && "wb-onescreen")}>
       {/* ================= ① 吸顶状态条 ================= */}
-      <div className="sticky top-0 z-20 rounded-lg border bg-card shadow-sm overflow-hidden">
+      <div className="sticky top-0 z-20 rounded-lg border bg-card shadow-sm overflow-hidden shrink-0">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-3.5 py-2">
           <div className="flex items-center gap-2">
             <Crosshair className="h-[18px] w-[18px] text-primary" aria-hidden="true" />
@@ -1393,6 +1366,29 @@ export function Workbench() {
               <RefreshCw className="h-3.5 w-3.5" />
               刷新
             </button>
+            <button
+              onClick={() => window.dispatchEvent(new Event("workbench:toggle-sidebar"))}
+              title="展开/收起左侧菜单"
+              className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2.5 py-1 text-[11px] hover:bg-muted transition-colors"
+            >
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="h-3.5 w-3.5" />
+              ) : (
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              )}
+              <span>{sidebarCollapsed ? "展开菜单" : "收起菜单"}</span>
+            </button>
+            <button
+              onClick={() => setOneScreen((v) => !v)}
+              title={oneScreen ? "切回自由布局（模块可拖拽/改大小）" : "切换为一屏视图（全部模块同屏）"}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-colors",
+                oneScreen ? "border-primary/40 bg-primary/10 text-primary" : "bg-card hover:bg-muted",
+              )}
+            >
+              {oneScreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              <span>{oneScreen ? "一屏视图" : "自由布局"}</span>
+            </button>
             <LayoutToolbar api={moduleApi} />
           </div>
         </div>
@@ -1408,166 +1404,120 @@ export function Workbench() {
         )}
       </div>
 
-      <ModuleDndContext api={moduleApi}>
-      <ModuleSection id="overview" api={moduleApi}>
-      {/* ================= ② 总览四格 + ③ 次级指标条 ================= */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-3">
+      {/* ================= 顶部通栏：盘中宽度 + 情绪周期（横跨全屏一行） ================= */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2 shrink-0">
         {/* 盘中宽度 */}
-        <div className="xl:col-span-4 rounded-lg border bg-card p-3">
+        <div className="rounded-lg border bg-card px-3 py-2">
           <div className="flex items-center gap-2">
-            <Activity className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-            <span className="text-[11px] font-semibold text-muted-foreground tracking-wide">
-              盘中宽度 · 全市场
+            <Activity className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
+            <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
+              盘中宽度
             </span>
             <span className="ml-auto">
               <Badge tone={isLive ? "accent" : "muted"}>{isLive ? "实时" : "收盘"}</Badge>
             </span>
           </div>
           {breadth ? (
-            <>
-              <div className="mt-1.5 flex items-baseline gap-2">
-                <span className="font-mono text-[27px] font-bold tabular-nums text-red-500 leading-none">
+            <div className="mt-1 flex items-center gap-3">
+              <div className="flex items-baseline gap-1 whitespace-nowrap shrink-0">
+                <span className="font-mono text-[22px] font-bold tabular-nums text-red-500 leading-none">
                   {breadth.up}
                 </span>
-                <span className="text-[11px] text-muted-foreground">涨</span>
-                <span className="font-mono text-[27px] font-bold tabular-nums text-green-600 leading-none ml-2">
+                <span className="text-[10px] text-muted-foreground">涨</span>
+                <span className="font-mono text-[22px] font-bold tabular-nums text-green-600 leading-none ml-1.5">
                   {breadth.down}
                 </span>
-                <span className="text-[11px] text-muted-foreground">跌</span>
-                <span className="ml-auto font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {breadth.total} 家 · 平 {breadth.flat}
-                </span>
+                <span className="text-[10px] text-muted-foreground">跌</span>
               </div>
-              <div className="mt-2 flex h-[7px] rounded-full overflow-hidden bg-muted">
-                <span
-                  className="block h-full bg-red-500"
-                  style={{ width: `${breadth.total ? (breadth.up / breadth.total) * 100 : 0}%` }}
-                />
-                <span
-                  className="block h-full bg-muted-foreground/40"
-                  style={{ width: `${breadth.total ? (breadth.flat / breadth.total) * 100 : 0}%` }}
-                />
-                <span
-                  className="block h-full bg-green-600"
-                  style={{ width: `${breadth.total ? (breadth.down / breadth.total) * 100 : 0}%` }}
-                />
+              <div className="flex h-[7px] flex-1 min-w-[30px] rounded-full overflow-hidden bg-muted">
+                <span className="block h-full bg-red-500" style={{ width: `${breadth.total ? (breadth.up / breadth.total) * 100 : 0}%` }} />
+                <span className="block h-full bg-muted-foreground/40" style={{ width: `${breadth.total ? (breadth.flat / breadth.total) * 100 : 0}%` }} />
+                <span className="block h-full bg-green-600" style={{ width: `${breadth.total ? (breadth.down / breadth.total) * 100 : 0}%` }} />
               </div>
-              <div className="mt-2 grid grid-cols-2 gap-1.5">
-                <MiniStat label="涨停家数" value={breadth.limit_up} tone="text-red-500" />
-                <MiniStat label="跌停家数" value={breadth.limit_down} tone="text-green-600" />
+              <div className="flex items-center gap-1.5 shrink-0">
+                <MiniStat label="涨停" value={breadth.limit_up} tone="text-red-500" />
+                <MiniStat label="跌停" value={breadth.limit_down} tone="text-green-600" />
               </div>
-            </>
-          ) : (
-            <div className="mt-2">
-              <Degraded error="盘中宽度暂不可用" />
+              <span className="font-mono text-[9.5px] text-muted-foreground tabular-nums whitespace-nowrap shrink-0">
+                {breadth.total} 家 · 平 {breadth.flat}
+              </span>
             </div>
+          ) : (
+            <div className="mt-2"><Degraded error="盘中宽度暂不可用" /></div>
           )}
         </div>
 
         {/* 情绪周期 */}
-        <div className="xl:col-span-4 rounded-lg border bg-card p-3">
+        <div className="rounded-lg border bg-card px-3 py-2">
           <div className="flex items-center gap-2">
-            <Flame className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-            <span className="text-[11px] font-semibold text-muted-foreground tracking-wide">
-              情绪周期 · 连板
+            <Flame className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
+            <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
+              情绪周期
             </span>
-            <span className="ml-auto flex items-center gap-1.5">
+            <span className="ml-auto flex items-center gap-1.5 shrink-0">
+              <span className="font-mono text-[9.5px] text-muted-foreground tabular-nums">
+                {emotion?.date ?? ""}
+              </span>
               <Badge tone={emotion?.is_today ? "accent" : "warn"}>
                 {emotion?.is_today ? "盘中口径" : "收盘定稿"}
               </Badge>
-              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                {emotion?.date ?? ""}
-              </span>
             </span>
           </div>
-          <div className="mt-2 grid grid-cols-3 gap-1.5">
+          <div className="mt-1 grid grid-cols-6 gap-1.5">
             <MiniStat label="涨停" value={heroCount} tone="text-red-500" />
-            <MiniStat
-              label="炸板"
-              value={emotion?.zb_count ?? "—"}
-              tone="text-amber-600"
-            />
+            <MiniStat label="炸板" value={emotion?.zb_count ?? "—"} tone="text-amber-600" />
             <MiniStat label="跌停" value={emotion?.dt_count ?? "—"} tone="text-green-600" />
             <MiniStat label="最高板" value={emotion?.max_boards ?? "—"} tone="text-orange-600" />
             <MiniStat label="连板家数" value={emotion?.lianban_count ?? "—"} tone="text-red-500" />
-            <MiniStat
-              label="封板率"
-              value={emotion?.seal_rate != null ? `${(emotion.seal_rate * 100).toFixed(0)}%` : "—"}
-              tone="text-amber-600"
-            />
+            <MiniStat label="封板率" value={emotion?.seal_rate != null ? `${(emotion.seal_rate * 100).toFixed(0)}%` : "—"} tone="text-amber-600" />
           </div>
         </div>
 
-        {/* 我的持仓 */}
-        <div className="xl:col-span-4 rounded-lg border bg-card p-3">
+        {/* 我的持仓 · 等权 */}
+        <div className="rounded-lg border bg-card px-3 py-2">
           <div className="flex items-center gap-2">
-            <Wallet className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-            <span className="text-[11px] font-semibold text-muted-foreground tracking-wide">
+            <Wallet className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
+            <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
               我的持仓 · 等权
             </span>
             <span className="ml-auto">
               <Badge tone="accent">{summary.n} 只</Badge>
             </span>
           </div>
-          <div className="mt-1.5 flex items-baseline gap-2">
-            <span
-              className={cn(
-                "font-mono text-[27px] font-bold tabular-nums leading-none",
-                summary.avgPnl >= 0 ? "text-red-500" : "text-green-600",
-              )}
-            >
-              {fmtPct(summary.avgPnl)}
-            </span>
-            <span className="text-[11px] text-muted-foreground">持仓盈亏</span>
-          </div>
-          <div className="mt-2 grid grid-cols-2 gap-1.5">
-            <MiniStat
-              label="组合涨跌"
-              value={fmtPct(summary.avgPct)}
-              tone={summary.avgPct >= 0 ? "text-red-500" : "text-green-600"}
-            />
-            <MiniStat label="技术信号" value={summary.totAlerts} tone="text-amber-600" />
-            <MiniStat label="其中高危" value={summary.totHigh} tone="text-red-500" />
-            <MiniStat
-              label="均线空头"
-              value={hasIntradayMA ? `${summary.bear}/${summary.n}` : "—"}
-              tone={summary.bear ? "text-green-600" : "text-muted-foreground"}
-            />
+          <div className="mt-1 flex items-center gap-3">
+            <div className="flex items-baseline gap-1.5 shrink-0">
+              <span className={cn("font-mono text-[22px] font-bold tabular-nums leading-none", summary.avgPnl >= 0 ? "text-red-500" : "text-green-600")}>
+                {fmtPct(summary.avgPnl)}
+              </span>
+              <span className="text-[10px] text-muted-foreground">盈亏</span>
+            </div>
+            <div className="flex items-center gap-1.5 flex-1 min-w-0">
+              <MiniStat label="组合涨跌" value={fmtPct(summary.avgPct)} tone={summary.avgPct >= 0 ? "text-red-500" : "text-green-600"} />
+              <MiniStat label="技术信号" value={summary.totAlerts} tone="text-amber-600" />
+              <MiniStat label="高危" value={summary.totHigh} tone="text-red-500" />
+              <MiniStat label="均线空头" value={hasIntradayMA ? `${summary.bear}/${summary.n}` : "—"} tone="text-muted-foreground" />
+            </div>
           </div>
         </div>
       </div>
 
-      {/* 次级指标条 */}
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border bg-card px-3.5 py-2">
-        <Chip
-          label={`昨日涨停(${ladder?.prev_date?.slice(5) ?? "—"})`}
-          value={ladder?.summary?.n_prev ?? "—"}
-        />
+      {/* ================= 次级指标条（全屏一行） ================= */}
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border bg-card px-3.5 py-1.5 shrink-0">
+        <Chip label={`昨日涨停(${ladder?.prev_date?.slice(5) ?? "—"})`} value={ladder?.summary?.n_prev ?? "—"} />
         <Chip label="覆盖" value={ladder?.summary?.coverage ?? "—"} />
         <Chip label="晋级" value={ladder?.summary?.promoted ?? "—"} tone="text-red-500" />
         <Chip label="炸板" value={ladder?.summary?.broken ?? "—"} tone="text-amber-600" />
-        <Chip
-          label="晋级率"
-          value={
-            ladder?.summary?.promotion_rate != null
-              ? `${(ladder.summary.promotion_rate * 100).toFixed(1)}%`
-              : "—"
-          }
-          tone="text-amber-600"
-        />
+        <Chip label="晋级率" value={ladder?.summary?.promotion_rate != null ? `${(ladder.summary.promotion_rate * 100).toFixed(1)}%` : "—"} tone="text-amber-600" />
         <Chip label="中位涨幅" value={fmtPct(ladder?.summary?.median_pct)} />
         <Chip label="主线板块" value={`${mainSectors}/${attack?.sector_count ?? 0}`} tone="text-orange-600" />
         <Chip label="技术信号" value={alertStats?.total ?? 0} tone="text-amber-600" />
         <Chip label="高危" value={summary.totHigh} tone="text-red-500" />
         <Chip label="盘中异动" value={movers?.movers?.length ?? 0} />
-        <Chip
-          label="盘口异动"
-          value={changes?.n_total ?? 0}
-          tone="text-red-600"
-        />
+        <Chip label="盘口异动" value={changes?.n_total ?? 0} tone="text-red-600" />
       </div>
 
-      </ModuleSection>
+      <div className={cn("flex flex-wrap items-start gap-3", oneScreen && "wb-grid")}>
+      <ModuleDndContext api={moduleApi}>
       <ModuleSection id="holdings" api={moduleApi}>
       {/* ================= ④ ★ 我的持仓（竖排卡片，可折叠 + 分时图） ================= */}
       <Panel
@@ -1598,10 +1548,10 @@ export function Workbench() {
         ) : (
           <div className="flex flex-col divide-y">
             {/* 列标签（与每张卡的折叠头一一对应） */}
-            <div className="flex items-center gap-2.5 px-3 py-1.5 bg-muted/50 border-b text-[9.5px] font-semibold text-muted-foreground">
+            <div className="flex items-center gap-2 px-3 py-1 bg-muted/50 border-b text-[9.5px] font-semibold text-muted-foreground">
               <span className="w-[3px] shrink-0" />
-              <span className="w-[128px] shrink-0">名称 / 代码</span>
-              <span className="text-right w-[66px] shrink-0">现价 / 当日</span>
+              <span className="w-[72px] shrink-0">名称 / 代码</span>
+              <span className="text-left w-[62px] shrink-0">现价 / 当日</span>
               <span className="text-right w-[54px] shrink-0">盈亏 / 成本</span>
               <span className="w-[74px] shrink-0">均线状态</span>
               <span className="hidden lg:block w-[209px] shrink-0">MA5 / 10 / 20 / 60</span>
@@ -1636,10 +1586,10 @@ export function Workbench() {
                         return next;
                       })
                     }
-                    className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-muted/40 transition-colors text-left"
+                    className="w-full flex items-center gap-2 px-3 py-1 hover:bg-muted/40 transition-colors text-left"
                   >
-                    <span className={cn("w-[3px] h-[26px] rounded-full shrink-0", rail)} />
-                    <span className="min-w-0 w-[128px] shrink-0">
+                    <span className={cn("w-[3px] h-[22px] rounded-full shrink-0", rail)} />
+                    <span className="min-w-0 w-[72px] shrink-0">
                       <span className="block text-[12.5px] font-semibold truncate leading-tight">
                         {h.name}
                       </span>
@@ -1648,7 +1598,7 @@ export function Workbench() {
                       </span>
                     </span>
 
-                    <span className="text-right shrink-0 w-[66px]">
+                    <span className="text-left shrink-0 w-[62px]">
                       <span className="block font-mono text-[13.5px] font-bold tabular-nums leading-tight">
                         {fmtNum(h.price)}
                       </span>
@@ -1818,13 +1768,11 @@ export function Workbench() {
 
       </ModuleSection>
       <ModuleSection id="tech" api={moduleApi}>
-      {/* ================= ⑤ 技术指标告警流 + 右侧统计栈 ================= */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-        <Panel
+      {/* ================= ⑤ 技术指标监控（单一信号流，5 条轮动） ================= */}
+      <Panel
           title="技术指标监控"
           icon={Bell}
-          hint="买入 / 卖出 / 做T 信号 · 按个股分组 · 点标题展开推理链"
-          className="xl:col-span-8"
+          hint="买入 / 卖出 / 做T 信号 · 最新 5 条轮动 · 点条展开推理链"
           action={
             <>
               <Badge>买入 + 卖出 + 做T</Badge>
@@ -1841,172 +1789,102 @@ export function Workbench() {
             <div className="p-4">
               <Degraded error={data.alerts.error} />
             </div>
-          ) : !alertGroups.length ? (
+          ) : !signalFeed.length ? (
             <div className="p-6 text-center text-[12px] text-muted-foreground">暂无技术信号</div>
           ) : (
-            <div className="max-h-[760px] overflow-y-auto">
-              {alertGroups.map((g) => (
-                <div key={g.code} className="border-b last:border-b-0">
-                  <div className="flex items-center gap-2 px-3.5 py-1.5 bg-muted/40 border-b sticky top-0 z-10">
-                    <span className="text-[12px] font-semibold">{g.name}</span>
-                    <span className="font-mono text-[9.5px] text-muted-foreground">{g.code}</span>
-                    {g.highs > 0 && <Badge tone="danger">高危 {g.highs}</Badge>}
-                    <span className="ml-auto font-mono text-[10px] text-muted-foreground tabular-nums">
-                      {alertStats?.per_stock?.[g.code]?.n ?? g.rows.length} 条
-                    </span>
-                  </div>
-                  {g.rows.map((a, i) => {
-                    const high = a.level === "high";
-                    const key = a.id ?? `${g.code}-${i}`;
-                    const expanded = openAlert === key;
-                    const raw = cleanMsg(a.msg ?? a.detail ?? "");
-                    const { title, body } = splitAlert(raw);
-                    return (
-                      <div key={key} className="border-b last:border-b-0 hover:bg-muted/20">
-                        <button
-                          type="button"
-                          onClick={() => setOpenAlert(expanded ? null : key)}
-                          className="w-full flex items-start gap-2.5 px-3.5 py-2 text-left"
-                        >
-                          <span
-                            className={cn(
-                              "w-[3px] rounded-full shrink-0 self-stretch min-h-[16px]",
-                              high ? "bg-red-500" : "bg-amber-400",
-                            )}
-                          />
-                          <span className="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0 mt-[3px]">
-                            {(a.ts ?? "").slice(-8)}
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-1.5 flex-wrap">
-                              {title && (
-                                <span
-                                  className={cn(
-                                    "text-[11px] font-bold px-1.5 py-[1px] rounded",
-                                    high ? "text-red-700 bg-red-50" : "text-amber-700 bg-amber-50",
-                                  )}
-                                >
-                                  {title}
-                                </span>
-                              )}
-                              {a.side === -1 && (
-                                <span className="text-[9.5px] font-bold px-1 py-px rounded bg-red-600 text-white">
-                                  卖
-                                </span>
-                              )}
-                              {a.side === 1 && (
-                                <span className="text-[9.5px] font-bold px-1 py-px rounded bg-red-500 text-white">
-                                  买
-                                </span>
-                              )}
-                              {a.price != null && (
-                                <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                                  @ {fmtNum(a.price)}
-                                </span>
-                              )}
-                            </span>
+            <>
+              <div className="px-3.5 py-1.5 bg-muted/30 border-b flex items-center gap-2 text-[10px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />
+                  轮动中 · 每 6 秒切换
+                </span>
+                <span className="ml-auto font-mono tabular-nums">
+                  第 {feedPage + 1} / {feedPages} 页 · 共 {signalFeed.length} 条
+                </span>
+              </div>
+              <div className="min-h-[300px]">
+                {visibleSignals.map((a, i) => {
+                  const high = a.level === "high";
+                  const key = a.id ?? `${a.code}-${a.ts}-${i}`;
+                  const expanded = openAlert === key;
+                  const raw = cleanMsg(a.msg ?? a.detail ?? "");
+                  const { title, body } = splitAlert(raw);
+                  return (
+                    <div key={key} className="border-b last:border-b-0 hover:bg-muted/20">
+                      <button
+                        type="button"
+                        onClick={() => setOpenAlert(expanded ? null : key)}
+                        className="w-full flex items-start gap-2.5 px-3.5 py-2 text-left"
+                      >
+                        <span
+                          className={cn(
+                            "w-[3px] rounded-full shrink-0 self-stretch min-h-[16px]",
+                            high ? "bg-red-500" : "bg-amber-400",
+                          )}
+                        />
+                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0 mt-[3px]">
+                          {(a.ts ?? "").slice(-8)}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5 flex-wrap">
                             <span
                               className={cn(
-                                "block mt-1 text-[11px] leading-relaxed text-muted-foreground",
-                                expanded ? "" : "line-clamp-2",
+                                "text-[11.5px] font-bold shrink-0",
+                                high ? "text-red-700" : "text-amber-700",
                               )}
                             >
-                              {body || "—"}
+                              {a.stockName}
                             </span>
-                          </span>
-                          <span className="shrink-0 text-muted-foreground mt-[3px]">
-                            {expanded ? (
-                              <ChevronDown className="h-3.5 w-3.5" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5" />
+                            {title && (
+                              <span
+                                className={cn(
+                                  "text-[11px] font-bold px-1.5 py-[1px] rounded",
+                                  high ? "text-red-700 bg-red-50" : "text-amber-700 bg-amber-50",
+                                )}
+                              >
+                                {title}
+                              </span>
+                            )}
+                            {a.side === -1 && (
+                              <span className="text-[9.5px] font-bold px-1 py-px rounded bg-red-600 text-white">
+                                卖
+                              </span>
+                            )}
+                            {a.side === 1 && (
+                              <span className="text-[9.5px] font-bold px-1 py-px rounded bg-red-500 text-white">
+                                买
+                              </span>
+                            )}
+                            {a.price != null && (
+                              <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                                @ {fmtNum(a.price)}
+                              </span>
                             )}
                           </span>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          )}
-        </Panel>
-
-        <div className="xl:col-span-4 space-y-3">
-          <Panel
-            title="技术信号分布"
-            icon={Flame}
-            hint={`${alertStats?.total ?? 0} 条`}
-            action={<Badge>按类型</Badge>}
-          >
-            {!alertStats?.by_type?.length ? (
-              <div className="p-4">
-                <Degraded error="暂无信号统计" />
-              </div>
-            ) : (
-              <div>
-                {alertStats.by_type.slice(0, 10).map((t) => {
-                  const pct = alertStats.total ? (t.count / alertStats.total) * 100 : 0;
-                  const tone = typeTone(t.label);
-                  return (
-                    <div key={t.label} className="flex items-center gap-2.5 px-3.5 py-[6px] border-b last:border-b-0">
-                      <span className={cn("text-[11px] font-semibold w-[66px] shrink-0", tone.text)}>
-                        {t.label}
-                      </span>
-                      <span className="flex-1 h-[6px] rounded-full bg-muted overflow-hidden min-w-[40px]">
-                        <span className={cn("block h-full rounded-full", tone.bar)} style={{ width: `${pct}%` }} />
-                      </span>
-                      <span className="font-mono text-[11px] font-semibold w-[30px] text-right tabular-nums">
-                        {t.count}
-                      </span>
+                          <span
+                            className={cn(
+                              "block mt-1 text-[11px] leading-relaxed text-muted-foreground",
+                              expanded ? "" : "line-clamp-2",
+                            )}
+                          >
+                            {body || "—"}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-muted-foreground mt-[3px]">
+                          {expanded ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                      </button>
                     </div>
                   );
                 })}
               </div>
-            )}
-          </Panel>
-
-          <Panel
-            title="持仓信号压力"
-            icon={Gauge}
-            hint="条数 / 高危占比"
-            action={<Badge>{holdings.length} 只持仓</Badge>}
-          >
-            {holdings.length ? (
-              <div>
-                {[...holdings]
-                  .map((h) => ({ h, s: alertStats?.per_stock?.[h.code] }))
-                  .sort((a, b) => (b.s?.n ?? 0) - (a.s?.n ?? 0))
-                  .map(({ h, s }) => {
-                    const n = s?.n ?? 0;
-                    const hi = s?.high ?? 0;
-                    const ratio = n ? (hi / n) * 100 : 0;
-                    return (
-                      <div key={h.code} className="flex items-center gap-2.5 px-3.5 py-[7px] border-b last:border-b-0">
-                        <span className="text-[11.5px] font-semibold w-[62px] shrink-0 truncate">{h.name}</span>
-                        <span className="flex-1 h-[6px] rounded-full bg-muted overflow-hidden min-w-[40px]">
-                          <span
-                            className="block h-full rounded-full bg-gradient-to-r from-orange-400 to-red-500"
-                            style={{ width: `${ratio}%` }}
-                          />
-                        </span>
-                        <span className="font-mono text-[11px] font-semibold w-[26px] text-right tabular-nums text-muted-foreground">
-                          {n}
-                        </span>
-                        <span className="font-mono text-[10.5px] font-semibold w-[38px] text-right tabular-nums text-red-700 bg-red-50 border border-red-200 rounded-full px-1 py-0.5">
-                          {hi}
-                        </span>
-                      </div>
-                    );
-                  })}
-              </div>
-            ) : (
-              <div className="p-4">
-                <Degraded error="暂无持仓" />
-              </div>
-            )}
-          </Panel>
-        </div>
-      </div>
+            </>
+          )}
+      </Panel>
 
       </ModuleSection>
       <ModuleSection id="ladder" api={moduleApi}>
@@ -2376,6 +2254,7 @@ export function Workbench() {
       </div>
       </ModuleSection>
       </ModuleDndContext>
+      </div>
     </div>
   );
 }
