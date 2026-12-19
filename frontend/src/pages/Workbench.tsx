@@ -1807,13 +1807,13 @@ export function Workbench() {
       {/* ================= ⑤ 技术指标告警流 + 右侧统计栈 ================= */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
         <Panel
-          title="技术指标告警"
+          title="技术指标监控"
           icon={Bell}
-          hint="按个股分组 · 点标题展开推理链"
+          hint="买入 / 卖出 / 做T 信号 · 按个股分组 · 点标题展开推理链"
           className="xl:col-span-8"
           action={
             <>
-              <Badge>监控池 + 做T + 卖点</Badge>
+              <Badge>买入 + 卖出 + 做T</Badge>
               {alertFresh?.latest_ts && (
                 <Badge tone={alertFresh.level === "live" ? "accent" : "muted"}>
                   最新 {String(alertFresh.latest_ts).slice(11, 16)}
