@@ -14,6 +14,7 @@ import {
   Loader2,
   Radar,
   RefreshCw,
+  Rocket,
   Target,
   Wallet,
 } from "lucide-react";
@@ -35,6 +36,7 @@ import { MinuteTrend, type MinutePoint } from "@/components/charts/MinuteTrend";
 //   ⑤ 技术指标告警流（宽幅 8）+ 右侧统计栈（4）
 //   ⑥ 昨日涨停梯队（7）+ 板块进攻顺序（5）
 //   ⑦ 自选观察池（通栏紧凑表）
+//   ⑦.6 实时涨幅猎手（通栏）：全市场涨幅榜 + 领涨行业/主线 + 催化标注
 //   ⑧ 盘中异动（5）+ 实时成交额榜（7）
 // ---------------------------------------------------------------------------
 
@@ -184,6 +186,66 @@ interface ChangesData {
   n_returned?: number;
   limit_per_kind?: number;
   note?: string;
+}
+
+/** 涨幅猎手：概念催化（东财概念板块实时强度打出来的解释）。 */
+interface GainerCatalyst {
+  tag: string;
+  /** 概念内样本数 */
+  n?: number;
+  avg_chg?: number;
+  limit_count?: number;
+  up_count?: number;
+  score?: number;
+}
+
+/** 涨幅猎手单只个股。 */
+interface GainerStock {
+  code: string;
+  name: string;
+  price?: number;
+  /** 实时涨幅 % */
+  chg?: number;
+  /** 竞价涨幅 %（非交易日无竞价数据 → null） */
+  auction_chg?: number | null;
+  /** 昨日涨停 */
+  yesterday_limit?: boolean;
+  /** 标签（行业口径 = 同花顺二级行业） */
+  concepts?: string[];
+  catalysts?: GainerCatalyst[];
+  industry_l1?: string;
+  industry_l2?: string;
+  industry_l3?: string;
+}
+
+interface GainerData {
+  stocks?: GainerStock[];
+  /** 全部命中数（未截断） */
+  total?: number;
+  n_returned?: number;
+  /** 其中昨日涨停家数 */
+  limit_total?: number;
+  /** 其中有竞价数据家数 */
+  auction_total?: number;
+  min_pct?: number;
+  fetched_at?: string;
+  /** 昨日涨停所依据的交易日 */
+  prev_date?: string;
+  /** 行情真实数据日（非交易日为上一交易日） */
+  data_date?: string;
+  is_today?: boolean;
+  /** 领涨板块 TOP15 */
+  tag_stats?: { tag: string; count: number; strong_count?: number; avg_chg?: number }[];
+  /** 今日主线概念 TOP20 */
+  concept_strength?: {
+    tag: string;
+    n?: number;
+    avg_chg?: number;
+    limit_count?: number;
+    up_count?: number;
+    score?: number;
+  }[];
+  source?: string;
 }
 
 interface AttackLeader {
@@ -338,6 +400,7 @@ interface WorkbenchPayload {
   indicators: { ok: boolean; data: Record<string, Indicators> | null; error?: string };
   intraday?: { ok: boolean; data: Record<string, IntradaySeries> | null; error?: string };
   volume_rank: { ok: boolean; data: VolumeData | null; error?: string };
+  gainers: { ok: boolean; data: GainerData | null; error?: string };
   sentiment: { ok: boolean; data: SentimentData | null; error?: string };
 }
 
@@ -708,6 +771,226 @@ function Degraded({ error }: { error?: string }) {
   );
 }
 
+
+/** 涨幅阈值档（后端按 3% 下发，前端可再筛）。 */
+const GAINER_PCT_STEPS = [3, 5, 7, 10];
+
+/** 实时涨幅猎手 —— 全市场涨幅榜 + 昨日涨停/竞价/行业/催化标注。 */
+function GainersPanel({
+  data,
+  ok,
+  error,
+  isLive,
+}: {
+  data?: GainerData | null;
+  ok?: boolean;
+  error?: string;
+  isLive?: boolean;
+}) {
+  const [minPct, setMinPct] = useState(5);
+  const [onlyLimit, setOnlyLimit] = useState(false);
+
+  const stocks = data?.stocks || [];
+  const shown = useMemo(
+    () =>
+      stocks.filter(
+        (s) => (s.chg ?? 0) >= minPct && (!onlyLimit || s.yesterday_limit),
+      ),
+    [stocks, minPct, onlyLimit],
+  );
+  const limitCount = useMemo(
+    () => stocks.filter((s) => s.yesterday_limit).length,
+    [stocks],
+  );
+  const tagStats = data?.tag_stats || [];
+  const hotConcepts = (data?.concept_strength || []).slice(0, 8);
+
+  return (
+    <Panel
+      title="实时涨幅猎手"
+      icon={Rocket}
+      hint={`全市场涨幅 · 数据日 ${data?.data_date ?? "—"}`}
+      className="xl:col-span-12"
+      action={
+        <>
+          <Badge tone={isLive ? "accent" : "muted"}>{isLive ? "盘中实时" : "收盘定稿"}</Badge>
+          <Badge tone="warn">命中 {(data?.total ?? 0).toLocaleString()} 只</Badge>
+        </>
+      }
+    >
+      {ok === false ? (
+        <div className="p-4">
+          <Degraded error={error} />
+        </div>
+      ) : !stocks.length ? (
+        <div className="p-6 text-center">
+          <div className="text-[12px] font-semibold text-muted-foreground">
+            当前无涨幅 ≥ {data?.min_pct ?? 3}% 的个股
+          </div>
+          <div className="mt-1 text-[10.5px] text-muted-foreground/70">
+            非交易时段或市场普遍平淡
+          </div>
+        </div>
+      ) : (
+        <div>
+          {/* 筛选条 */}
+          <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-2 border-b bg-muted/20">
+            <span className="text-[10px] text-muted-foreground mr-0.5">涨幅≥</span>
+            {GAINER_PCT_STEPS.map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => setMinPct(p)}
+                className={cn(
+                  "text-[10.5px] font-semibold px-2 py-0.5 rounded-full border transition-colors tabular-nums",
+                  minPct === p
+                    ? "bg-primary text-primary-foreground border-primary"
+                    : "bg-card text-muted-foreground border-border hover:bg-muted",
+                )}
+              >
+                {p}%
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setOnlyLimit((v) => !v)}
+              title="只看昨日涨停的票"
+              className={cn(
+                "text-[10.5px] font-semibold px-2 py-0.5 rounded-full border transition-colors",
+                onlyLimit
+                  ? "bg-red-600 text-white border-red-600"
+                  : "bg-card text-muted-foreground border-border hover:bg-muted",
+              )}
+            >
+              昨涨停 {limitCount}
+            </button>
+            <span className="ml-auto text-[10px] text-muted-foreground tabular-nums">
+              显示 {shown.length} / {stocks.length}
+              {data && data.n_returned != null && data.n_returned < (data.total ?? 0)
+                ? ` · 全市场 ${data.total}`
+                : ""}
+            </span>
+          </div>
+
+          {/* 领涨板块 + 今日主线 */}
+          {(tagStats.length > 0 || hotConcepts.length > 0) && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-4 gap-y-1.5 px-3.5 py-2 border-b bg-muted/10">
+              {tagStats.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="text-[9.5px] text-muted-foreground shrink-0">领涨行业</span>
+                  {tagStats.slice(0, 8).map((t) => (
+                    <span
+                      key={t.tag}
+                      title={`${t.tag} · ${t.count} 只 · 均涨幅 ${fmtPct(t.avg_chg)}`}
+                      className="text-[10px] px-1.5 py-0.5 rounded border border-border bg-card tabular-nums"
+                    >
+                      <span className="font-semibold">{t.tag}</span>
+                      <span className="ml-1 text-muted-foreground">{t.count}</span>
+                      <span className="ml-1 text-red-500">{fmtPct(t.avg_chg, 1)}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {hotConcepts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="text-[9.5px] text-muted-foreground shrink-0">今日主线</span>
+                  {hotConcepts.map((c) => (
+                    <span
+                      key={c.tag}
+                      title={`${c.tag} · ${c.n ?? 0} 只 · 均涨幅 ${fmtPct(c.avg_chg)} · 涨停 ${c.limit_count ?? 0} 家`}
+                      className="text-[10px] px-1.5 py-0.5 rounded border border-orange-200 bg-orange-50/60 tabular-nums"
+                    >
+                      <span className="font-semibold text-orange-700">{c.tag}</span>
+                      <span className="ml-1 text-muted-foreground">{c.n ?? 0}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 个股表 */}
+          <div className="max-h-[420px] overflow-y-auto">
+            <table className="w-full text-[11.5px]">
+              <thead className="sticky top-0 bg-card z-10">
+                <tr className="border-b border-border">
+                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2.5 py-1.5 w-[132px]">
+                    名称
+                  </th>
+                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[62px]">
+                    代码
+                  </th>
+                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[64px]">
+                    现价
+                  </th>
+                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[66px]">
+                    涨幅
+                  </th>
+                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[58px]">
+                    竞价
+                  </th>
+                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2 py-1.5">
+                    行业 / 催化
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((s) => (
+                  <tr key={s.code} className="border-b border-border/50 last:border-b-0 hover:bg-muted/30">
+                    <td className="px-2.5 py-1.5 w-[132px]">
+                      <span className="font-semibold">{s.name}</span>
+                      {s.yesterday_limit && (
+                        <span className="ml-1.5 text-[9px] px-1 py-px rounded bg-red-600 text-white align-middle">
+                          昨涨停
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 w-[62px] font-mono text-[10px] text-muted-foreground">
+                      {s.code}
+                    </td>
+                    <td className="px-2 py-1.5 w-[64px] text-right font-mono tabular-nums">
+                      {fmtNum(s.price)}
+                    </td>
+                    <td
+                      className={cn(
+                        "px-2 py-1.5 w-[66px] text-right font-mono font-semibold tabular-nums",
+                        pctCls(s.chg),
+                      )}
+                    >
+                      {fmtPct(s.chg)}
+                    </td>
+                    <td
+                      className={cn(
+                        "px-2 py-1.5 w-[58px] text-right font-mono tabular-nums",
+                        pctCls(s.auction_chg),
+                      )}
+                    >
+                      {fmtPct(s.auction_chg, 1)}
+                    </td>
+                    <td className="px-2 py-1.5 min-w-0">
+                      <span className="text-[10.5px]">{s.industry_l2 || s.concepts?.[0] || "—"}</span>
+                      {(s.catalysts || []).length > 0 && (
+                        <span className="ml-1.5 text-[9.5px] text-orange-700">
+                          {(s.catalysts || []).slice(0, 2).map((c) => c.tag).join(" · ")}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!shown.length && (
+              <div className="p-6 text-center text-[11px] text-muted-foreground">
+                没有符合条件的个股
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
 function Badge({
   children,
   tone = "muted",
@@ -923,6 +1206,7 @@ export function Workbench() {
   const alertFresh = data?.alerts?.data?.fresh;
   const pool = data?.pool?.data;
   const volume = data?.volume_rank?.data;
+  const gainers = data?.gainers?.data;
   const breadth = data?.sentiment?.data?.intraday;
   const indicators = data?.indicators?.data ?? {};
   const intradayRaw = data?.intraday?.data;
@@ -1957,6 +2241,14 @@ export function Workbench() {
         data={changes}
         ok={data?.changes?.ok}
         error={data?.changes?.error}
+        isLive={isLive}
+      />
+
+      {/* ================= ⑦.6 实时涨幅猎手 ================= */}
+      <GainersPanel
+        data={gainers}
+        ok={data?.gainers?.ok}
+        error={data?.gainers?.error}
         isLive={isLive}
       />
 

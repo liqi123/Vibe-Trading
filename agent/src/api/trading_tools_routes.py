@@ -2622,6 +2622,9 @@ def _market_snapshot(limit: int = 20) -> dict:
         "as_of": datetime.now().strftime("%H:%M:%S"),
         "quote_time": quote_time,
         "top_amount": top_amount,
+        # 全量行情字典：供同一次拉取的其他子源复用（实时涨幅猎手），
+        # 避免再打一次腾讯全市场接口（~3s/轮）。fetch_detail 是 fetch_quotes 的超集。
+        "quotes": quotes,
     }
     _market_snapshot_cache = result
     _market_snapshot_time = now
@@ -9288,6 +9291,8 @@ def _wb_fetch_ladder() -> dict:
 
 
 _WORKBENCH_TTL = 10  # 秒（HTTP 层的"新鲜度"标记）
+_WB_GAINERS_MIN_PCT = 3.0   # 涨幅猎手下限（前端可再筛 3/5/7/10）
+_WB_GAINERS_LIMIT = 200     # 下发条数上限（防止 payload 膨胀）
 _workbench_cache: dict | None = None
 _workbench_cache_time: float = 0.0
 _workbench_refresh_flag = threading.Event()
@@ -9390,6 +9395,48 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
             "as_of": snap.get("as_of"),
             "quote_time": snap.get("quote_time"),
             "source": "tencent-live",
+        }
+
+    # ---- 5.5 实时涨幅猎手 ----
+    # 复用全市场快照**已经拉好的**行情，不重复打腾讯接口（省 ~3s/轮）；
+    # 再叠加本地库的昨日涨停 / 竞价涨幅 / 同花顺行业 / 概念催化。
+    def _fetch_gainers():
+        from data.gainers import fetch as gainers_fetch, universe as gainers_universe
+
+        snap = _market_snapshot(limit=max(limit_stocks, 12))
+        snap_quotes = snap.get("quotes") or {}
+        codes, names = gainers_universe()
+        if not codes:
+            raise RuntimeError("股票列表为空")
+        if not snap_quotes:
+            raise RuntimeError("全市场行情快照不可用")
+        subset = {c: snap_quotes[c] for c in codes if c in snap_quotes}
+
+        res = gainers_fetch(min_pct=_WB_GAINERS_MIN_PCT, top=0, sort_by="chg",
+                            quotes=subset, codes=codes, names=names)
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "涨幅扫描失败")
+
+        stocks = res.get("stocks") or []
+        # 真实数据日以行情时间戳为准（非交易日拿到的是上一交易日收盘价）
+        qt = max((str((snap_quotes.get(c) or {}).get("quote_time") or "") for c in subset),
+                 default="")
+        data_date = f"{qt[:4]}-{qt[4:6]}-{qt[6:8]}" if len(qt) >= 8 else ""
+        today = datetime.now().strftime("%Y-%m-%d")
+        return {
+            "stocks": stocks[:_WB_GAINERS_LIMIT],
+            "total": len(stocks),
+            "n_returned": min(len(stocks), _WB_GAINERS_LIMIT),
+            "limit_total": res.get("limit_total"),
+            "auction_total": res.get("auction_total"),
+            "min_pct": _WB_GAINERS_MIN_PCT,
+            "fetched_at": res.get("fetched_at"),
+            "prev_date": res.get("prev_date"),
+            "data_date": data_date,
+            "is_today": bool(data_date) and data_date == today,
+            "tag_stats": res.get("tag_stats") or [],
+            "concept_strength": res.get("concept_strength") or [],
+            "source": "tencent-live+gainers",
         }
 
     # ---- 5. 技术告警流：只下发监控池内个股 ----
@@ -9503,6 +9550,7 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
         "indicators": _wb_section(_fetch_indicators),
         "intraday": _wb_section(_fetch_intraday),
         "volume_rank": _wb_section(_fetch_volume_rank),
+        "gainers": _wb_section(_fetch_gainers),
         "sentiment": _wb_section(_fetch_sentiment),
     }
 
@@ -9572,6 +9620,7 @@ def get_workbench(limit_alerts: int = 40, limit_stocks: int = 12, refresh: bool 
       - pool        自选池分组 + 实时报价
       - indicators  盘中口径技术指标（实时价算 MA/RSI + VWAP/量比/振幅/换手）
       - volume_rank 实时成交额榜 TOP N（按当日累计成交额）
+      - gainers     实时涨幅猎手（全市场涨幅榜 + 昨日涨停/竞价/行业/催化标注）
       - sentiment   盘中宽度（实时涨跌家数/涨跌停）
 
     数据由后台刷新线程常驻更新，本接口只读缓存 → 毫秒级返回。
