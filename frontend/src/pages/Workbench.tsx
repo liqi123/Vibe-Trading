@@ -21,6 +21,12 @@ import {
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { MinuteTrend, type MinutePoint } from "@/components/charts/MinuteTrend";
+import {
+  ModuleSection,
+  ModuleDndContext,
+  LayoutToolbar,
+  useModuleLayout,
+} from "@/components/workbench/ModuleSection";
 
 // ---------------------------------------------------------------------------
 // 盯盘 + 决策一体工作台
@@ -1151,6 +1157,7 @@ function Chip({ label, value, tone }: { label: string; value: React.ReactNode; t
 }
 
 export function Workbench() {
+  const moduleApi = useModuleLayout();
   const [data, setData] = useState<WorkbenchPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -1314,7 +1321,7 @@ export function Workbench() {
   const heroCount = emotion?.zt_count ?? "—";
 
   return (
-    <div className="p-3.5 space-y-3">
+    <div className="p-3.5 flex flex-col gap-3">
       {/* ================= ① 吸顶状态条 ================= */}
       <div className="sticky top-0 z-20 rounded-lg border bg-card shadow-sm overflow-hidden">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-3.5 py-2">
@@ -1386,6 +1393,7 @@ export function Workbench() {
               <RefreshCw className="h-3.5 w-3.5" />
               刷新
             </button>
+            <LayoutToolbar api={moduleApi} />
           </div>
         </div>
         {session?.hint && (
@@ -1400,6 +1408,8 @@ export function Workbench() {
         )}
       </div>
 
+      <ModuleDndContext api={moduleApi}>
+      <ModuleSection id="overview" api={moduleApi}>
       {/* ================= ② 总览四格 + ③ 次级指标条 ================= */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-3">
         {/* 盘中宽度 */}
@@ -1557,6 +1567,8 @@ export function Workbench() {
         />
       </div>
 
+      </ModuleSection>
+      <ModuleSection id="holdings" api={moduleApi}>
       {/* ================= ④ ★ 我的持仓（竖排卡片，可折叠 + 分时图） ================= */}
       <Panel
         title="我的持仓"
@@ -1804,6 +1816,8 @@ export function Workbench() {
         )}
       </Panel>
 
+      </ModuleSection>
+      <ModuleSection id="tech" api={moduleApi}>
       {/* ================= ⑤ 技术指标告警流 + 右侧统计栈 ================= */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
         <Panel
@@ -1994,6 +2008,8 @@ export function Workbench() {
         </div>
       </div>
 
+      </ModuleSection>
+      <ModuleSection id="ladder" api={moduleApi}>
       {/* ================= ⑥ 梯队 + 板块进攻 ================= */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
         <Panel
@@ -2138,6 +2154,8 @@ export function Workbench() {
         </Panel>
       </div>
 
+      </ModuleSection>
+      <ModuleSection id="watchlist" api={moduleApi}>
       {/* ================= ⑦ 自选观察池（通栏紧凑表） ================= */}
       <Panel
         title="自选观察池"
@@ -2236,6 +2254,8 @@ export function Workbench() {
         )}
       </Panel>
 
+      </ModuleSection>
+      <ModuleSection id="changes" api={moduleApi}>
       {/* ================= ⑦.5 全市场盘口异动（东财官方 22 类标签） ================= */}
       <ChangesPanel
         data={changes}
@@ -2244,6 +2264,8 @@ export function Workbench() {
         isLive={isLive}
       />
 
+      </ModuleSection>
+      <ModuleSection id="gainers" api={moduleApi}>
       {/* ================= ⑦.6 实时涨幅猎手 ================= */}
       <GainersPanel
         data={gainers}
@@ -2252,6 +2274,8 @@ export function Workbench() {
         isLive={isLive}
       />
 
+      </ModuleSection>
+      <ModuleSection id="intraday" api={moduleApi}>
       {/* ================= ⑧ 盘中异动 + 实时成交额榜 ================= */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
         <Panel
@@ -2350,6 +2374,8 @@ export function Workbench() {
           )}
         </Panel>
       </div>
+      </ModuleSection>
+      </ModuleDndContext>
     </div>
   );
 }
