@@ -788,6 +788,16 @@ def stats_backtests_status(task_id: str):
     return resp
 
 
+def _market_live() -> bool:
+    """当前是否盘中实时（供前端在非盘中暂停轮询；节假日按交易日历判定）。"""
+    try:
+        from src.api.trading_tools_routes import _wb_session
+
+        return bool(_wb_session().get("is_live"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @router.get("/stats/tech-monitor")
 def stats_tech_monitor(codes: str = "sz300136,sz002585", intraday: str = ""):
     """技术指标只读快照：MA/BOLL/MACD 当前值与位置，供前端指标监控页轮询。
@@ -801,7 +811,7 @@ def stats_tech_monitor(codes: str = "sz300136,sz002585", intraday: str = ""):
         from analysis.tech_monitor import snapshot
 
         items = snapshot(code_list, intraday_periods=periods)
-        return {"available": True, "items": items}
+        return {"available": True, "items": items, "is_live": _market_live()}
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 
@@ -912,7 +922,7 @@ def stats_entry_a_alerts(codes: str = "") -> dict:
     }
     targets = [c for c in code_list if c in holdings] if code_list else list(holdings)
     if not targets:
-        return {"available": True, "items": [], "note": "监控池中无自选持仓股"}
+        return {"available": True, "items": [], "note": "监控池中无自选持仓股", "is_live": _market_live()}
 
     try:
         quotes = fetch_detail([add_prefix(c) for c in targets])
@@ -970,7 +980,8 @@ def stats_entry_a_alerts(codes: str = "") -> dict:
                 "events": watch_events_by_code.get(code, []),
             })
         return {"available": True, "items": items,
-                "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+                "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "is_live": _market_live()}
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Activity, ChevronRight, Loader2, Plus, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { msUntilNextMarketOpen } from "@/lib/marketSession";
 import { cn } from "@/lib/utils";
 
 interface IntradayMacd {
@@ -326,6 +327,7 @@ interface TechPayload {
   available: boolean;
   error?: string;
   items: TechItem[];
+  is_live?: boolean;
 }
 
 interface TechAlert {
@@ -593,6 +595,8 @@ export function TechMonitor() {
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
   const loadController = useRef<AbortController | null>(null);
+  const liveRef = useRef<boolean | null>(null);
+  const [live, setLive] = useState<boolean | null>(null);
   const [alerts, setAlerts] = useState<TechAlert[]>([]);
   const [entryItems, setEntryItems] = useState<EntryAItem[]>([]);
   const [entryAsOf, setEntryAsOf] = useState("");
@@ -892,6 +896,10 @@ export function TechMonitor() {
         controller.signal,
       );
       if (controller.signal.aborted) return;
+      if (typeof r.is_live === "boolean") {
+        liveRef.current = r.is_live;
+        setLive(r.is_live);
+      }
       if (!r.available) {
         setErr(r.error || "接口返回不可用");
       } else {
@@ -924,7 +932,8 @@ export function TechMonitor() {
       inFlight = true;
       await load();
       inFlight = false;
-      if (!stopped) timer = setTimeout(poll, 15000);
+      if (stopped) return;
+      timer = setTimeout(poll, liveRef.current === false ? msUntilNextMarketOpen() : 15000);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
@@ -953,11 +962,15 @@ export function TechMonitor() {
       }
       inFlight = true;
       try {
-        const r = await api.tools.get<{ alerts?: TechAlert[] }>("/tech-watch/alerts?limit=20");
+        const r = await api.tools.get<{ alerts?: TechAlert[]; is_live?: boolean }>("/tech-watch/alerts?limit=20");
+        if (typeof r.is_live === "boolean") {
+          liveRef.current = r.is_live;
+          setLive(r.is_live);
+        }
         if (!dead) setAlerts(Array.isArray(r.alerts) ? r.alerts.slice(-20).reverse() : []);
       } catch { /* 告警接口失败不影响指标刷新 */ }
       inFlight = false;
-      if (!dead) timer = setTimeout(pull, 20000);
+      if (!dead) timer = setTimeout(pull, liveRef.current === false ? msUntilNextMarketOpen() : 20000);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
@@ -986,16 +999,20 @@ export function TechMonitor() {
       }
       inFlight = true;
       try {
-        const r = await api.tools.get<{ available: boolean; items?: EntryAItem[]; as_of?: string }>(
+        const r = await api.tools.get<{ available: boolean; items?: EntryAItem[]; as_of?: string; is_live?: boolean }>(
           `/vibe/stats/entry-a-alerts?codes=${encodeURIComponent(codes)}`,
         );
+        if (typeof r.is_live === "boolean") {
+          liveRef.current = r.is_live;
+          setLive(r.is_live);
+        }
         if (!dead && r.available) {
           setEntryItems(Array.isArray(r.items) ? r.items : []);
           setEntryAsOf(r.as_of || "");
         }
       } catch { /* 告警接口失败不影响指标刷新 */ }
       inFlight = false;
-      if (!dead) timer = setTimeout(pull, 15000);
+      if (!dead) timer = setTimeout(pull, liveRef.current === false ? msUntilNextMarketOpen() : 15000);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
@@ -1018,7 +1035,7 @@ export function TechMonitor() {
           <Activity className="h-6 w-6 text-amber-500" />
           技术指标监控
           <span className="text-sm font-normal text-muted-foreground">
-            {lastUpdated && `上次成功刷新 ${lastUpdated} · 15 秒自动刷新`}
+            {lastUpdated && `上次成功刷新 ${lastUpdated} · ${live === false ? "非盘中已暂停自动刷新" : "15 秒自动刷新"}`}
           </span>
         </h1>
         <div className="relative flex w-full flex-wrap items-center gap-2 sm:w-auto">

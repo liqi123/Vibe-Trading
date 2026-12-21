@@ -2783,12 +2783,12 @@ def _em_num(v) -> int:
         return 0
 
 
-_A_INDEX_CODES = ["sh000001", "sz399001", "sz399006", "sh000300"]  # 上证/深成/创业板/沪深300
+_A_INDEX_CODES = ["sh000001", "sz399001", "sz399006", "sh000688"]  # 上证/深成/创业板/科创50
 
 
 @router.get("/market/indices")
 def get_market_indices() -> list[dict]:
-    """A股大盘指数实时行情（上证/深证成指/创业板指/沪深300），腾讯源。"""
+    """A股大盘指数实时行情（上证/深证成指/创业板指/科创50），腾讯源。"""
     from data.tencent_quotes import fetch_quotes
 
     quotes = fetch_quotes(_A_INDEX_CODES)
@@ -8790,7 +8790,7 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
         missing = [a for a in alerts if str(a.get("id")) in keep_ids and str(a.get("id")) not in tail_ids]
         merged = sorted(tail + missing, key=lambda x: str(x.get("ts", "")))
         return _ok(alerts=merged[-max(limit, len(missing) + 8):], updated_at=(data.get("updated_at") if isinstance(data, dict) else ""),
-                   pool=pool)
+                   pool=pool, is_live=bool(_wb_session().get("is_live")))
     except Exception as exc:
         _log.error("tech-watch alerts failed: %s", exc, exc_info=True)
         return _err(str(exc), alerts=[])

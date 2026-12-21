@@ -9,7 +9,6 @@ import {
   ChevronRight,
   Crosshair,
   Flame,
-  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -22,14 +21,17 @@ import {
   Wallet,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { msUntilNextMarketOpen } from "@/lib/marketSession";
 import { cn } from "@/lib/utils";
 import { MinuteTrend, type MinutePoint } from "@/components/charts/MinuteTrend";
 import {
   ModuleSection,
   ModuleDndContext,
-  LayoutToolbar,
   useModuleLayout,
+  GRID_COLS,
+  DEFAULT_MODULE_WIDTHS,
 } from "@/components/workbench/ModuleSection";
+import { useAutoLayout } from "@/components/workbench/autoLayout";
 
 // ---------------------------------------------------------------------------
 // 盯盘 + 决策一体工作台
@@ -332,8 +334,6 @@ interface Indicators {
   open?: number | null;
   high?: number | null;
   low?: number | null;
-  /** 现价在当日高低区间位置 % */
-  price_pos?: number | null;
   /** 行情快照时间 YYYYMMDDHHMMSS */
   quote_time?: string;
 }
@@ -468,20 +468,6 @@ function maState(price?: number | null, ind?: Indicators): { text: string; tone:
   return { text: "均线纠缠", tone: "am" };
 }
 
-/** RSI14 判档：>80 超买（危险）、<30 超卖。 */
-function rsiState(ind?: Indicators): { text: string; tone: Tone } {
-  const rsi = ind?.rsi14;
-  if (rsi == null) {
-    // 收盘口径的 RSI 也是盘后定稿数据 → 后端不下发
-    return { text: ind?.basis === "close" ? "收盘口径" : "—", tone: "muted" };
-  }
-  if (rsi >= 80) return { text: `${rsi.toFixed(0)} 超买`, tone: "up" };
-  if (rsi >= 60) return { text: `${rsi.toFixed(0)} 偏强`, tone: "am" };
-  if (rsi <= 30) return { text: `${rsi.toFixed(0)} 超卖`, tone: "dn" };
-  if (rsi <= 45) return { text: `${rsi.toFixed(0)} 偏弱`, tone: "muted" };
-  return { text: `${rsi.toFixed(0)} 中性`, tone: "muted" };
-}
-
 const toneText = (tone: string) =>
   tone === "up"
     ? "text-red-600"
@@ -520,9 +506,10 @@ const MA_ROWS: readonly { key: "ma5" | "ma10" | "ma20" | "ma60"; label: string }
   { key: "ma60", label: "MA60" },
 ];
 
-/** 观察池只展示 MA5 / MA20 两根（横向空间有限）。 */
-const MA_ROWS_SHORT: readonly { key: "ma5" | "ma20"; label: string }[] = [
+/** 我的持仓展示 MA5 / MA10 / MA20 三根（不显示 MA60）。 */
+const MA_ROWS_HOLD: readonly { key: "ma5" | "ma10" | "ma20"; label: string }[] = [
   { key: "ma5", label: "MA5" },
+  { key: "ma10", label: "MA10" },
   { key: "ma20", label: "MA20" },
 ];
 
@@ -549,7 +536,7 @@ function Panel({
       <header className="flex items-center gap-2 px-3.5 py-2 border-b bg-muted/40 shrink-0">
         <Icon className="h-4 w-4 text-primary shrink-0" aria-hidden="true" />
         <h2 className="text-[13px] font-semibold whitespace-nowrap">{title}</h2>
-        {hint && <span className="text-[10.5px] text-muted-foreground truncate">{hint}</span>}
+        {hint && <span className="text-[10.5px] text-muted-foreground truncate max-w-[8rem]" title={hint}>{hint}</span>}
         {action && <div className="ml-auto shrink-0 flex items-center gap-1.5">{action}</div>}
       </header>
       <div className={cn("flex-1 min-h-0", bodyClass)}>{children}</div>
@@ -607,16 +594,21 @@ function ChangesPanel({
   error?: string;
   isLive?: boolean;
 }) {
-  const kinds = data?.kinds || {};
   const events = data?.events || [];
   const shown = events;
+  // 盘口异常分类统计（后端 kinds 一直有数据，前端这条统计条一度被删掉 → 用户 2026-12-20 问「盘口异常为什么没了」）
+  const kinds = data?.kinds || {};
+  const groupCounts = CHANGE_GROUPS.map((g) => ({
+    group: g.group,
+    sum: g.kinds.reduce((a, k) => a + (kinds[k] || 0), 0),
+  })).filter((g) => g.sum > 0);
 
   return (
     <Panel
       title="全市场盘口异动"
       icon={Radar}
       hint={`按时间倒序 · ${data?.date ?? ""}`}
-      className="xl:col-span-12"
+      className="w-full"
       action={
         <>
           <Badge tone={isLive ? "accent" : "muted"}>{isLive ? "盘中实时" : "收盘定稿"}</Badge>
@@ -637,20 +629,21 @@ function ChangesPanel({
         </div>
       ) : (
         <div>
-          {/* 分组统计条 */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 px-3.5 py-2 border-b bg-muted/10">
-            {CHANGE_GROUPS.map((g) => {
-              const hit = g.kinds.filter((k) => (kinds[k] || 0) > 0);
-              const sum = hit.reduce((a, k) => a + (kinds[k] || 0), 0);
-              return (
-                <div key={g.group} className="rounded border border-border bg-card px-2 py-1.5 min-w-0">
-                  <div className="text-[9.5px] text-muted-foreground truncate">{g.group}</div>
-                  <div className="text-[12px] font-semibold tabular-nums">{sum}</div>
-                </div>
-              );
-            })}
-          </div>
-
+          {/* 盘口异常分类统计（一行排开，装不下换行） */}
+          {groupCounts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-1 border-b bg-muted/5">
+              <span className="text-[10px] font-semibold shrink-0">盘口异常</span>
+              {groupCounts.map((g) => (
+                <span
+                  key={g.group}
+                  className="text-[10px] px-1.5 py-0.5 rounded border border-border bg-card tabular-nums whitespace-nowrap"
+                >
+                  <span className="text-muted-foreground">{g.group}</span>
+                  <span className="ml-1 font-semibold">{g.sum}</span>
+                </span>
+              ))}
+            </div>
+          )}
           {/* 事件流 */}
           <div className="flex items-center gap-2 px-3.5 py-1.5 border-b bg-muted/10">
             <span className="text-[10.5px] font-semibold">全部异动</span>
@@ -661,43 +654,51 @@ function ChangesPanel({
               {data?.date} · {data?.is_today ? "当日盘中" : "收盘定稿"}
             </span>
           </div>
-          <div className="max-h-[320px] overflow-y-auto">
-            {shown.slice(0, 120).map((e, i) => {
-              const detail = fmtChangeInfo(e);
-              return (
-                <div
-                  key={`${e.symbol}-${e.kind}-${e.time_raw}-${i}`}
-                  className="flex items-center gap-2.5 px-3.5 py-[7px] border-b last:border-b-0 hover:bg-muted/30"
-                >
-                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums w-[52px] shrink-0">
-                    {e.time?.slice(0, 5)}
-                  </span>
-                  {e.tone === "up" ? (
-                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-red-500" />
-                  ) : e.tone === "down" ? (
-                    <ArrowDownRight className="h-3.5 w-3.5 shrink-0 text-green-600" />
-                  ) : (
-                    <Activity className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  )}
-                  <span className="text-[12px] font-semibold truncate max-w-[86px]">{e.name}</span>
-                  <span className="font-mono text-[9.5px] text-muted-foreground shrink-0">{e.code}</span>
-                  <Badge tone={e.tone === "up" ? "danger" : e.tone === "down" ? "accent" : "muted"}>
-                    {e.kind}
-                  </Badge>
-                  {detail && (
-                    <span className="text-[10px] text-muted-foreground/80 truncate hidden md:inline">
-                      {detail}
-                    </span>
-                  )}
-                  <span className="ml-auto font-mono text-[12px] font-semibold tabular-nums shrink-0">
-                    {fmtNum(e.price)}
-                  </span>
-                  <span className={cn("font-mono text-[12px] font-semibold tabular-nums shrink-0", pctCls(e.pct))}>
-                    {fmtPct(e.pct)}
-                  </span>
-                </div>
-              );
-            })}
+          <div className="max-h-[320px] overflow-y-auto overflow-x-auto">
+            <table className="text-[12px]">
+              <tbody>
+                {shown.map((e, i) => {
+                  const detail = fmtChangeInfo(e);
+                  return (
+                    <tr
+                      key={`${e.symbol}-${e.kind}-${e.time_raw}-${i}`}
+                      className="border-b last:border-b-0 hover:bg-muted/30"
+                    >
+                      <td className="pl-2 pr-1 py-[7px] w-[36px] font-mono text-[10px] text-muted-foreground tabular-nums whitespace-nowrap">
+                        {e.time?.slice(0, 5)}
+                      </td>
+                      <td className="px-1 py-[7px] w-[16px]">
+                        {e.tone === "up" ? (
+                          <ArrowUpRight className="h-3.5 w-3.5 text-red-500" />
+                        ) : e.tone === "down" ? (
+                          <ArrowDownRight className="h-3.5 w-3.5 text-green-600" />
+                        ) : (
+                          <Activity className="h-3.5 w-3.5 text-muted-foreground" />
+                        )}
+                      </td>
+                      <td className="px-1.5 py-[7px] leading-tight whitespace-nowrap min-w-[60px]">
+                        <span className="block font-semibold">{e.name}</span>
+                        <span className="block font-mono text-[9.5px] text-muted-foreground">{e.code}</span>
+                      </td>
+                      <td className="px-1 py-[7px]">
+                        <Badge tone={e.tone === "up" ? "danger" : e.tone === "down" ? "accent" : "muted"}>
+                          {e.kind}
+                        </Badge>
+                      </td>
+                      <td className="px-1.5 py-[7px] text-[10px] text-muted-foreground/80 col-wide whitespace-nowrap">
+                        {detail}
+                      </td>
+                      <td className="px-1.5 py-[7px] text-right font-mono font-semibold tabular-nums whitespace-nowrap col-mid">
+                        {fmtNum(e.price)}
+                      </td>
+                      <td className={cn("pl-1 pr-2 py-[7px] text-right font-mono font-semibold tabular-nums whitespace-nowrap", pctCls(e.pct))}>
+                        {fmtPct(e.pct)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
@@ -756,7 +757,7 @@ function GainersPanel({
       title="实时涨幅猎手"
       icon={Rocket}
       hint={`全市场涨幅 · 数据日 ${data?.data_date ?? "—"}`}
-      className="xl:col-span-12"
+      className="w-full"
       action={
         <>
           <Badge tone={isLive ? "accent" : "muted"}>{isLive ? "盘中实时" : "收盘定稿"}</Badge>
@@ -818,17 +819,21 @@ function GainersPanel({
             </span>
           </div>
 
-          {/* 领涨板块 + 今日主线 */}
+          {/* 领涨板块 + 今日主线
+              2026-12-20 用户口径：「这个占的面积太大，先试试不竖着展开，
+              领涨行业和今日主线分为两排横着展示」「不要都挤到一排」。
+              → 两组各占一排（两排），排内标签横向流动、装不下就换行，
+                既不竖着堆，也不在一条里硬挤 + 横向滚动。 */}
           {(tagStats.length > 0 || hotConcepts.length > 0) && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-4 gap-y-1.5 px-3.5 py-2 border-b bg-muted/10">
+            <div className="flex flex-col gap-1 px-3.5 py-1.5 border-b bg-muted/10">
               {tagStats.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
                   <span className="text-[9.5px] text-muted-foreground shrink-0">领涨行业</span>
                   {tagStats.slice(0, 8).map((t) => (
                     <span
                       key={t.tag}
                       title={`${t.tag} · ${t.count} 只 · 均涨幅 ${fmtPct(t.avg_chg)}`}
-                      className="text-[10px] px-1.5 py-0.5 rounded border border-border bg-card tabular-nums"
+                      className="text-[10px] px-1.5 py-0.5 rounded border border-border bg-card tabular-nums whitespace-nowrap"
                     >
                       <span className="font-semibold">{t.tag}</span>
                       <span className="ml-1 text-muted-foreground">{t.count}</span>
@@ -838,13 +843,13 @@ function GainersPanel({
                 </div>
               )}
               {hotConcepts.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
                   <span className="text-[9.5px] text-muted-foreground shrink-0">今日主线</span>
                   {hotConcepts.map((c) => (
                     <span
                       key={c.tag}
                       title={`${c.tag} · ${c.n ?? 0} 只 · 均涨幅 ${fmtPct(c.avg_chg)} · 涨停 ${c.limit_count ?? 0} 家`}
-                      className="text-[10px] px-1.5 py-0.5 rounded border border-orange-200 bg-orange-50/60 tabular-nums"
+                      className="text-[10px] px-1.5 py-0.5 rounded border border-orange-200 bg-orange-50/60 tabular-nums whitespace-nowrap"
                     >
                       <span className="font-semibold text-orange-700">{c.tag}</span>
                       <span className="ml-1 text-muted-foreground">{c.n ?? 0}</span>
@@ -856,26 +861,23 @@ function GainersPanel({
           )}
 
           {/* 个股表 */}
-          <div className="max-h-[420px] overflow-y-auto">
-            <table className="w-full text-[11.5px]">
+          <div className="max-h-[420px] overflow-y-auto overflow-x-auto">
+            <table className="text-[11.5px]">
               <thead className="sticky top-0 bg-card z-10">
                 <tr className="border-b border-border">
-                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2.5 py-1.5 w-[132px]">
-                    名称
+                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2.5 py-1.5 whitespace-nowrap">
+                    名称 / 代码
                   </th>
-                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[62px]">
-                    代码
-                  </th>
-                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[64px]">
+                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 whitespace-nowrap">
                     现价
                   </th>
-                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[66px]">
+                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 whitespace-nowrap">
                     涨幅
                   </th>
-                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 w-[58px]">
+                  <th className="text-right font-medium text-[10px] text-muted-foreground px-2 py-1.5 whitespace-nowrap col-mid">
                     竞价
                   </th>
-                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2 py-1.5">
+                  <th className="text-left font-medium text-[10px] text-muted-foreground px-2 py-1.5 col-wide">
                     行业 / 催化
                   </th>
                 </tr>
@@ -883,23 +885,23 @@ function GainersPanel({
               <tbody>
                 {shown.map((s) => (
                   <tr key={s.code} className="border-b border-border/50 last:border-b-0 hover:bg-muted/30">
-                    <td className="px-2.5 py-1.5 w-[132px]">
-                      <span className="font-semibold">{s.name}</span>
-                      {s.yesterday_limit && (
-                        <span className="ml-1.5 text-[9px] px-1 py-px rounded bg-red-600 text-white align-middle">
-                          昨涨停
-                        </span>
-                      )}
+                    <td className="px-2.5 py-1.5 whitespace-nowrap leading-tight min-w-[64px]">
+                      <span className="block">
+                        <span className="font-semibold">{s.name}</span>
+                        {s.yesterday_limit && (
+                          <span className="ml-1.5 text-[9px] px-1 py-px rounded bg-red-600 text-white align-middle">
+                            昨涨停
+                          </span>
+                        )}
+                      </span>
+                      <span className="block font-mono text-[9.5px] text-muted-foreground">{s.code}</span>
                     </td>
-                    <td className="px-2 py-1.5 w-[62px] font-mono text-[10px] text-muted-foreground">
-                      {s.code}
-                    </td>
-                    <td className="px-2 py-1.5 w-[64px] text-right font-mono tabular-nums">
+                    <td className="px-2 py-1.5 text-right font-mono tabular-nums whitespace-nowrap">
                       {fmtNum(s.price)}
                     </td>
                     <td
                       className={cn(
-                        "px-2 py-1.5 w-[66px] text-right font-mono font-semibold tabular-nums",
+                        "px-2 py-1.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap",
                         pctCls(s.chg),
                       )}
                     >
@@ -907,21 +909,21 @@ function GainersPanel({
                     </td>
                     <td
                       className={cn(
-                        "px-2 py-1.5 w-[58px] text-right font-mono tabular-nums",
+                        "px-2 py-1.5 text-right font-mono tabular-nums whitespace-nowrap col-mid",
                         pctCls(s.auction_chg),
                       )}
                     >
                       {fmtPct(s.auction_chg, 1)}
                     </td>
-                    <td className="px-2 py-1.5 min-w-0">
+                    <td className="px-2 py-1.5 min-w-0 col-wide">
                       <span className="text-[10.5px]">{s.industry_l2 || s.concepts?.[0] || "—"}</span>
                       {(s.catalysts || []).length > 0 && (
                         <span className="ml-1.5 text-[9.5px] text-orange-700">
                           {(s.catalysts || []).slice(0, 2).map((c) => c.tag).join(" · ")}
                         </span>
-                      )}
-                    </td>
-                  </tr>
+                          )}
+                        </td>
+                      </tr>
                 ))}
               </tbody>
             </table>
@@ -962,9 +964,9 @@ function Badge({
 /** 总览小格：标签 + 数值 + 说明，三行固定高度，不会挤成两行。 */
 function MiniStat({ label, value, tone }: { label: string; value: React.ReactNode; tone?: string }) {
   return (
-    <div className="rounded border border-border bg-muted/25 px-2 py-1.5 min-w-0">
+    <div className="rounded border border-border bg-muted/25 px-2 py-0.5 min-w-0">
       <div className="text-[9.5px] text-muted-foreground truncate leading-tight">{label}</div>
-      <div className={cn("font-mono text-[14px] font-bold tabular-nums leading-tight mt-0.5", tone)}>{value}</div>
+      <div className={cn("font-mono text-[13px] font-bold tabular-nums leading-tight", tone)}>{value}</div>
     </div>
   );
 }
@@ -1006,54 +1008,18 @@ function MaCells({
   );
 }
 
-/** 区间位置条：轨道=当日高→低，实心块=现价，蓝线=分时均价(VWAP)。 */
-function RangeBar({ ind }: { ind?: Indicators }) {
-  const lo = ind?.low;
-  const hi = ind?.high;
-  const px = ind?.price;
-  const vwap = ind?.vwap;
-  if (lo == null || hi == null || px == null || hi <= lo) {
-    return <span className="text-[10.5px] text-muted-foreground">—</span>;
-  }
-  const posOf = (v: number) => Math.min(100, Math.max(0, ((v - lo) / (hi - lo)) * 100));
-  const p = posOf(px);
-  const v = vwap != null ? posOf(vwap) : null;
-  return (
-    <div className="flex items-center gap-1.5">
-      <div
-        className="relative h-[15px] w-[76px] rounded-sm bg-muted border border-border overflow-hidden"
-        title={`低 ${fmtNum(lo, 2)} · 均价 ${fmtNum(vwap, 3)} · 高 ${fmtNum(hi, 2)}`}
-      >
-        <span
-          className="absolute inset-y-0 left-0 bg-gradient-to-r from-green-500/10 to-red-500/20"
-          style={{ width: `${p}%` }}
-        />
-        {v != null && (
-          <span className="absolute inset-y-0 w-[1.5px] bg-blue-500" style={{ left: `${v}%` }} />
-        )}
-        <span className="absolute inset-y-0 w-[2px] bg-foreground" style={{ left: `${p}%` }} />
-      </div>
-      <span
-        className={cn(
-          "font-mono text-[10.5px] font-semibold tabular-nums",
-          vwap != null && px >= vwap ? "text-red-600" : "text-green-700",
-        )}
-      >
-        {ind?.price_pos != null ? `${ind.price_pos.toFixed(0)}%` : "—"}
-      </span>
-    </div>
-  );
-}
-
 /** 信号类型标签组。 */
 function SignalChips({
   tags,
   max = 3,
   emptyText = "无信号",
+  maxWidth,
 }: {
   tags: { label: string; count: number }[];
   max?: number;
   emptyText?: string;
+  /** 单个标签的最大宽度（px）。超出截断，避免卡片变窄时撑破容器。 */
+  maxWidth?: number;
 }) {
   if (!tags.length) {
     return (
@@ -1064,21 +1030,21 @@ function SignalChips({
   }
   const shown = tags.slice(0, max);
   const rest = tags.slice(max).reduce((s, t) => s + t.count, 0);
+  const chipCls = "text-[9.5px] font-semibold px-1.5 py-0.5 rounded border whitespace-nowrap overflow-hidden text-ellipsis";
   return (
-    <div className="flex flex-wrap gap-1">
+    <div className="flex flex-wrap gap-1 min-w-0">
       {shown.map((t) => (
         <span
           key={t.label}
-          className={cn(
-            "text-[9.5px] font-semibold px-1.5 py-0.5 rounded border whitespace-nowrap",
-            typeTone(t.label).chip,
-          )}
+          className={cn(chipCls, typeTone(t.label).chip)}
+          style={maxWidth ? { maxWidth } : undefined}
+          title={`${t.label} ${t.count}`}
         >
           {t.label} {t.count}
         </span>
       ))}
       {rest > 0 && (
-        <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded border border-border bg-muted text-muted-foreground whitespace-nowrap">
+        <span className={cn(chipCls, "border-border bg-muted text-muted-foreground")}>
           +{rest}
         </span>
       )}
@@ -1098,17 +1064,31 @@ function Chip({ label, value, tone }: { label: string; value: React.ReactNode; t
 
 export function Workbench() {
   const moduleApi = useModuleLayout();
+  const modulesRef = useRef<HTMLDivElement | null>(null);
   const [data, setData] = useState<WorkbenchPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [lastAt, setLastAt] = useState("");
   const [openAlert, setOpenAlert] = useState<string | null>(null);
-  const [oneScreen, setOneScreen] = useState(
-    () => localStorage.getItem("wb-one-screen") !== "off",
-  );
+  const [oneScreen, setOneScreen] = useState(() => {
+    // 迁移：旧版默认一屏视图（锁死宽度），强制升级为自由布局，避免旧状态掩盖缩放手柄
+    localStorage.removeItem("wb-one-screen");
+    return localStorage.getItem("wb-one-screen-v2") === "on";
+  });
   useEffect(() => {
-    localStorage.setItem("wb-one-screen", oneScreen ? "on" : "off");
+    localStorage.setItem("wb-one-screen-v2", oneScreen ? "on" : "off");
   }, [oneScreen]);
+  // 自动排版：按每张卡内容的真实宽度分配**像素宽度**（容器宽度 = 表格实际宽度），
+  // 避免「卡片很宽但文字只占一半」的大片空气。用户手动改过宽度后改用手动模式。
+  useAutoLayout(
+    modulesRef,
+    moduleApi.layout.order,
+    oneScreen ? "fixed" : moduleApi.auto ? "auto" : "manual",
+    moduleApi.layout.widths,
+    GRID_COLS,
+    12,
+    DEFAULT_MODULE_WIDTHS,
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem("qa-sidebar") === "collapsed",
   );
@@ -1118,12 +1098,12 @@ export function Workbench() {
     window.addEventListener("workbench:sidebar-state", onState);
     return () => window.removeEventListener("workbench:sidebar-state", onState);
   }, []);
-  /** 折叠的持仓代码集合（默认全部折叠；新增持仓自动折叠，手动展开状态本次会话内保留） */
-  const [collapsedCodes, setCollapsedCodes] = useState<Set<string>>(new Set());
-  const seenHoldingCodesRef = useRef<Set<string>>(new Set());
+  /** 手动展开的持仓代码集合（默认全部折叠；新增持仓自动折叠，展开状态本次会话内保留） */
+  const [expandedCodes, setExpandedCodes] = useState<Set<string>>(new Set());
   const inFlight = useRef(false);
-  // 轮询频率由后端按交易时段给：盘中 10s，盘后 60s
+  // 轮询频率由后端按交易时段给：盘中 10s；非盘中不轮询，只在下一交易时段开盘时唤醒
   const pollMs = useRef(POLL_MS);
+  const liveRef = useRef<boolean | null>(null);
 
   const load = useCallback(async (force = false) => {
     if (inFlight.current) return;
@@ -1136,6 +1116,7 @@ export function Workbench() {
       setErr("");
       setLastAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       if (r.session?.poll_ms) pollMs.current = r.session.poll_ms;
+      if (typeof r.session?.is_live === "boolean") liveRef.current = r.session.is_live;
     } catch (e) {
       setErr(e instanceof Error ? e.message : "加载失败");
     } finally {
@@ -1148,7 +1129,8 @@ export function Workbench() {
     let timer: number | undefined;
     const tick = async () => {
       await load();
-      timer = window.setTimeout(tick, pollMs.current);
+      const delay = liveRef.current === false ? msUntilNextMarketOpen() : pollMs.current;
+      timer = window.setTimeout(tick, delay);
     };
     void tick();
     return () => {
@@ -1198,24 +1180,6 @@ export function Workbench() {
     [pool],
   );
 
-  // 持仓默认折叠：首次见到某只票时加入折叠集合；用户手动展开后不会被轮询重置，
-  // 只有新出现的持仓才折叠。这样既能一屏看全，又能点开细看某只。
-  useEffect(() => {
-    setCollapsedCodes((prev) => {
-      let next = prev;
-      for (const h of holdings) {
-        if (!seenHoldingCodesRef.current.has(h.code)) {
-          seenHoldingCodesRef.current.add(h.code);
-          if (!next.has(h.code)) {
-            next = new Set(next);
-            next.add(h.code);
-          }
-        }
-      }
-      return next;
-    });
-  }, [holdings]);
-
   /** 技术信号流：全部告警按时间倒序拉平，每条带个股名（不再按个股分栏）。 */
   const signalFeed = useMemo(() => {
     const nameOf = (code?: string) =>
@@ -1228,20 +1192,7 @@ export function Workbench() {
       .sort((x, y) => String(y.ts ?? "").localeCompare(String(x.ts ?? "")));
   }, [alerts, holdings, observations]);
 
-  /** 轮动：最多 5 条一页，每 6 秒翻到下一页；告警量变化时回到第一页。 */
-  const FEED_PAGE_SIZE = 5;
-  const feedPages = Math.max(1, Math.ceil(signalFeed.length / FEED_PAGE_SIZE));
-  const [feedPage, setFeedPage] = useState(0);
-  useEffect(() => setFeedPage(0), [signalFeed.length]);
-  useEffect(() => {
-    if (feedPages <= 1) return;
-    const id = window.setInterval(() => setFeedPage((p) => (p + 1) % feedPages), 6000);
-    return () => window.clearInterval(id);
-  }, [feedPages]);
-  const visibleSignals = useMemo(
-    () => signalFeed.slice(feedPage * FEED_PAGE_SIZE, (feedPage + 1) * FEED_PAGE_SIZE),
-    [signalFeed, feedPage],
-  );
+  /** 信号流全量展示，由滚动条查看历史信号（不再自动轮动）。 */
 
   /** 组合汇总（等权）。 */
   const summary = useMemo(() => {
@@ -1271,15 +1222,6 @@ export function Workbench() {
     }
     return map;
   }, [alertStats]);
-
-  /** 持仓最新一条告警（展开行里显示）。 */
-  const latestAlertOf = useMemo(() => {
-    const map = new Map<string, Alert>();
-    for (const a of alerts) {
-      if (a.code && !map.has(a.code)) map.set(a.code, a);
-    }
-    return map;
-  }, [alerts]);
 
   if (loading && !data) {
     return (
@@ -1389,25 +1331,14 @@ export function Workbench() {
               {oneScreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
               <span>{oneScreen ? "一屏视图" : "自由布局"}</span>
             </button>
-            <LayoutToolbar api={moduleApi} />
           </div>
         </div>
-        {session?.hint && (
-          <div className="px-3.5 py-1 border-t bg-muted/25 text-[10.5px] text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-0.5">
-            <span>{session.hint}</span>
-            {!hasIntradayMA && (
-              <span className="text-amber-700">
-                收盘口径的 MA/RSI 属盘后数据，本页不展示
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
       {/* ================= 顶部通栏：盘中宽度 + 情绪周期（横跨全屏一行） ================= */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-2 shrink-0">
         {/* 盘中宽度 */}
-        <div className="rounded-lg border bg-card px-3 py-2">
+        <div className="rounded-lg border bg-card px-3 py-1">
           <div className="flex items-center gap-2">
             <Activity className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
             <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
@@ -1418,13 +1349,13 @@ export function Workbench() {
             </span>
           </div>
           {breadth ? (
-            <div className="mt-1 flex items-center gap-3">
+            <div className="mt-0.5 flex items-center gap-3">
               <div className="flex items-baseline gap-1 whitespace-nowrap shrink-0">
-                <span className="font-mono text-[22px] font-bold tabular-nums text-red-500 leading-none">
+                <span className="font-mono text-[18px] font-bold tabular-nums text-red-500 leading-none">
                   {breadth.up}
                 </span>
                 <span className="text-[10px] text-muted-foreground">涨</span>
-                <span className="font-mono text-[22px] font-bold tabular-nums text-green-600 leading-none ml-1.5">
+                <span className="font-mono text-[18px] font-bold tabular-nums text-green-600 leading-none ml-1.5">
                   {breadth.down}
                 </span>
                 <span className="text-[10px] text-muted-foreground">跌</span>
@@ -1448,7 +1379,7 @@ export function Workbench() {
         </div>
 
         {/* 情绪周期 */}
-        <div className="rounded-lg border bg-card px-3 py-2">
+        <div className="rounded-lg border bg-card px-3 py-1">
           <div className="flex items-center gap-2">
             <Flame className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
             <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
@@ -1463,7 +1394,7 @@ export function Workbench() {
               </Badge>
             </span>
           </div>
-          <div className="mt-1 grid grid-cols-6 gap-1.5">
+          <div className="mt-0.5 grid grid-cols-6 gap-1.5">
             <MiniStat label="涨停" value={heroCount} tone="text-red-500" />
             <MiniStat label="炸板" value={emotion?.zb_count ?? "—"} tone="text-amber-600" />
             <MiniStat label="跌停" value={emotion?.dt_count ?? "—"} tone="text-green-600" />
@@ -1474,7 +1405,7 @@ export function Workbench() {
         </div>
 
         {/* 我的持仓 · 等权 */}
-        <div className="rounded-lg border bg-card px-3 py-2">
+        <div className="rounded-lg border bg-card px-3 py-1">
           <div className="flex items-center gap-2">
             <Wallet className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
             <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
@@ -1484,9 +1415,9 @@ export function Workbench() {
               <Badge tone="accent">{summary.n} 只</Badge>
             </span>
           </div>
-          <div className="mt-1 flex items-center gap-3">
+          <div className="mt-0.5 flex items-center gap-3">
             <div className="flex items-baseline gap-1.5 shrink-0">
-              <span className={cn("font-mono text-[22px] font-bold tabular-nums leading-none", summary.avgPnl >= 0 ? "text-red-500" : "text-green-600")}>
+              <span className={cn("font-mono text-[18px] font-bold tabular-nums leading-none", summary.avgPnl >= 0 ? "text-red-500" : "text-green-600")}>
                 {fmtPct(summary.avgPnl)}
               </span>
               <span className="text-[10px] text-muted-foreground">盈亏</span>
@@ -1516,26 +1447,25 @@ export function Workbench() {
         <Chip label="盘口异动" value={changes?.n_total ?? 0} tone="text-red-600" />
       </div>
 
-      <div className={cn("flex flex-wrap items-start gap-3", oneScreen && "wb-grid")}>
-      <ModuleDndContext api={moduleApi}>
+      <div ref={modulesRef} className={cn("wb-modules items-start gap-3", oneScreen && "wb-grid")}>
+      <ModuleDndContext api={moduleApi} resizable={!oneScreen}>
       <ModuleSection id="holdings" api={moduleApi}>
       {/* ================= ④ ★ 我的持仓（竖排卡片，可折叠 + 分时图） ================= */}
       <Panel
         title="我的持仓"
         icon={Wallet}
         hint={`${holdings.length} 只 · 竖排卡片 · 点卡片展开分时图/分时量`}
+        className="w-full hold-cols"
         action={
           <>
             <Badge>监控池 + 成本</Badge>
             <button
               onClick={() =>
-                setCollapsedCodes(
-                  (prev) => (prev.size === 0 ? new Set(holdings.map((h) => h.code)) : new Set()),
-                )
+                setExpandedCodes((prev) => (prev.size === 0 ? new Set(holdings.map((h) => h.code)) : new Set()))
               }
               className="inline-flex items-center gap-1 rounded-md border bg-card px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground hover:bg-muted transition-colors"
             >
-              {collapsedCodes.size === 0 ? "全部折叠" : "全部展开"}
+              {expandedCodes.size === 0 ? "全部展开" : "全部折叠"}
             </button>
             <Badge tone={isLive ? "accent" : "muted"}>{isLive ? "盘中口径" : "收盘口径"}</Badge>
           </>
@@ -1546,30 +1476,26 @@ export function Workbench() {
             <Degraded error="暂无持仓" />
           </div>
         ) : (
-          <div className="flex flex-col divide-y">
+          <div className="flex flex-col divide-y h-full overflow-y-auto">
             {/* 列标签（与每张卡的折叠头一一对应） */}
-            <div className="flex items-center gap-2 px-3 py-1 bg-muted/50 border-b text-[9.5px] font-semibold text-muted-foreground">
+            <div className="sticky top-0 z-10 flex items-center gap-2 px-3 py-1 bg-muted/80 border-b text-[9.5px] font-semibold text-muted-foreground">
               <span className="w-[3px] shrink-0" />
               <span className="w-[72px] shrink-0">名称 / 代码</span>
               <span className="text-left w-[62px] shrink-0">现价 / 当日</span>
               <span className="text-right w-[54px] shrink-0">盈亏 / 成本</span>
               <span className="w-[74px] shrink-0">均线状态</span>
-              <span className="hidden lg:block w-[209px] shrink-0">MA5 / 10 / 20 / 60</span>
-              <span className="hidden md:block text-right w-[52px] shrink-0">RSI14</span>
-              <span className="hidden md:block text-right w-[44px] shrink-0">量比</span>
-              <span className="hidden xl:block text-right w-[58px] shrink-0">均价偏离</span>
-              <span className="hidden xl:block w-[112px] shrink-0">区间位置</span>
-              <span className="ml-auto shrink-0 pr-5">信号</span>
-            </div>
+              <span className="hold-col-ma w-[156px] shrink-0">MA5 / 10 / 20</span>
+              <span className="text-right w-[44px] shrink-0">量比</span>
+              <span className="hold-col-vwap text-right w-[58px] shrink-0">均价偏离</span>
+              <span className="ml-auto shrink-0 pr-5">信号</span>            </div>
             {holdings.map((h) => {
               const ind = indicators[h.code];
               const ma = maState(h.price, ind);
-              const rsi = rsiState(ind);
               const stat = alertStats?.per_stock?.[h.code];
               const nAlerts = stat?.n ?? 0;
               const nHigh = stat?.high ?? 0;
               const tags = holdingSignalTags.get(h.code) ?? [];
-              const collapsed = collapsedCodes.has(h.code);
+              const collapsed = !expandedCodes.has(h.code);
               const rail = nHigh > 0 ? "bg-red-500" : nAlerts > 0 ? "bg-amber-400" : "bg-green-500";
               const series = stableIntraday[h.code];
               const bars = series?.bars ?? [];
@@ -1579,7 +1505,7 @@ export function Workbench() {
                   {/* ---------- 折叠头：一眼看完这只票的关键指标 ---------- */}
                   <button
                     onClick={() =>
-                      setCollapsedCodes((prev) => {
+                      setExpandedCodes((prev) => {
                         const next = new Set(prev);
                         if (next.has(h.code)) next.delete(h.code);
                         else next.add(h.code);
@@ -1622,17 +1548,13 @@ export function Workbench() {
                       </span>
                     </span>
 
-                    <span className="hidden lg:block shrink-0">
-                      <MaCells price={h.price} ind={ind} />
-                    </span>
-
-                    <span className={cn("hidden md:block text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[52px]", toneText(rsi.tone))}>
-                      {rsi.text}
+                    <span className="hold-col-ma shrink-0">
+                      <MaCells price={h.price} ind={ind} rows={MA_ROWS_HOLD} />
                     </span>
 
                     <span
                       className={cn(
-                        "hidden md:block text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[44px]",
+                        "text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[44px]",
                         (ind?.volume_ratio ?? 0) >= 1.2
                           ? "text-red-600"
                           : (ind?.volume_ratio ?? 0) < 0.8
@@ -1643,16 +1565,12 @@ export function Workbench() {
                       {fmtNum(ind?.volume_ratio)}
                     </span>
 
-                    <span className={cn("hidden xl:block text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[58px]", pctCls(ind?.price_vs_vwap))}>
+                    <span className={cn("hold-col-vwap text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[58px]", pctCls(ind?.price_vs_vwap))}>
                       {fmtPct(ind?.price_vs_vwap)}
                     </span>
 
-                    <span className="hidden xl:block shrink-0">
-                      <RangeBar ind={ind} />
-                    </span>
-
-                    <span className="ml-auto shrink-0">
-                      <SignalChips tags={tags} max={2} />
+                    <span className="ml-auto min-w-0 shrink flex justify-end">
+                      <SignalChips tags={tags} max={2} maxWidth={110} />
                     </span>
 
                     <span className="shrink-0 text-muted-foreground">
@@ -1667,10 +1585,10 @@ export function Workbench() {
                   {/* ---------- 展开体：分时图 + 分时量 + 明细 ---------- */}
                   {!collapsed && (
                     <div className="px-3 pb-3 pt-1">
-                      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
+                      <div className="grid grid-cols-1 gap-2">
                         {/* 分时图 + 分时量柱 */}
-                        <div className="xl:col-span-8 min-w-0 rounded-md border bg-card p-2">
-                          <div className="flex items-center gap-2.5 mb-1 px-0.5">
+                        <div className="min-w-0 rounded-md border bg-card p-2">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mb-1 px-0.5">
                             <span className="text-[10.5px] font-semibold text-muted-foreground">
                               当日分时
                             </span>
@@ -1712,10 +1630,10 @@ export function Workbench() {
                           )}
                         </div>
 
-                        {/* 明细指标 + 最新信号 */}
-                        <div className="xl:col-span-4 min-w-0 flex flex-col gap-2">
+                        {/* 明细指标 */}
+                        <div className="min-w-0 flex flex-col gap-2">
                           <div className="rounded-md border bg-card p-2.5">
-                            <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                            <div className="grid grid-cols-5 gap-x-2.5 gap-y-1">
                               {[
                                 { l: "今开", v: fmtNum(ind?.open, 2) },
                                 { l: "最高", v: fmtNum(ind?.high, 2) },
@@ -1735,26 +1653,6 @@ export function Workbench() {
                               ))}
                             </div>
                           </div>
-
-                          <div className="rounded-md border bg-card p-2.5 min-w-0">
-                            <div className="flex items-center gap-2 mb-1">
-                              <span className="text-[10px] font-semibold text-muted-foreground">
-                                最新信号
-                              </span>
-                              {nHigh > 0 && <Badge tone="danger">{nHigh} 高危</Badge>}
-                              {nAlerts > 0 && <Badge tone="warn">{nAlerts} 条</Badge>}
-                              {nAlerts === 0 && <Badge>无信号</Badge>}
-                            </div>
-                            {latestAlertOf.get(h.code) ? (
-                              <div className="text-[11px] leading-relaxed text-muted-foreground bg-muted/30 border rounded px-2.5 py-1.5 max-h-[86px] overflow-y-auto">
-                                {cleanMsg(latestAlertOf.get(h.code)!.msg ?? "")}
-                              </div>
-                            ) : (
-                              <div className="text-[11px] text-muted-foreground">
-                                监控池无告警，趋势正常。
-                              </div>
-                            )}
-                          </div>
                         </div>
                       </div>
                     </div>
@@ -1768,11 +1666,11 @@ export function Workbench() {
 
       </ModuleSection>
       <ModuleSection id="tech" api={moduleApi}>
-      {/* ================= ⑤ 技术指标监控（单一信号流，5 条轮动） ================= */}
+      {/* ================= ⑤ 技术指标监控（单一信号流，滚动查看全部） ================= */}
       <Panel
           title="技术指标监控"
           icon={Bell}
-          hint="买入 / 卖出 / 做T 信号 · 最新 5 条轮动 · 点条展开推理链"
+          hint="买入 / 卖出 / 做T 信号 · 滚动查看全部 · 点条展开推理链"
           action={
             <>
               <Badge>买入 + 卖出 + 做T</Badge>
@@ -1796,14 +1694,14 @@ export function Workbench() {
               <div className="px-3.5 py-1.5 bg-muted/30 border-b flex items-center gap-2 text-[10px] text-muted-foreground">
                 <span className="inline-flex items-center gap-1">
                   <span className="h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />
-                  轮动中 · 每 6 秒切换
+                  实时信号流
                 </span>
                 <span className="ml-auto font-mono tabular-nums">
-                  第 {feedPage + 1} / {feedPages} 页 · 共 {signalFeed.length} 条
+                  共 {signalFeed.length} 条 · 滚动查看历史
                 </span>
               </div>
-              <div className="min-h-[300px]">
-                {visibleSignals.map((a, i) => {
+              <div className="min-h-[300px] max-h-[360px] overflow-y-auto">
+                {signalFeed.map((a, i) => {
                   const high = a.level === "high";
                   const key = a.id ?? `${a.code}-${a.ts}-${i}`;
                   const expanded = openAlert === key;
@@ -1887,98 +1785,14 @@ export function Workbench() {
       </Panel>
 
       </ModuleSection>
-      <ModuleSection id="ladder" api={moduleApi}>
-      {/* ================= ⑥ 梯队 + 板块进攻 ================= */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-        <Panel
-          title={
-            ladder?.is_today === false
-              ? `涨停梯队 · ${ladder?.target_date ?? ""} 晋级结果`
-              : "昨日涨停梯队 · 今日晋级"
-          }
-          icon={Layers}
-          hint={`${ladder?.summary?.n_prev ?? 0} 只 · 基准 ${ladder?.prev_date ?? "—"}`}
-          className="xl:col-span-7"
-          action={
-            <>
-              <Badge tone={ladder?.is_today ? "accent" : "warn"}>
-                {ladder?.is_today ? "盘中口径" : "收盘定稿"}
-              </Badge>
-              <Badge>晋级 {ladder?.summary?.promoted ?? 0}</Badge>
-              <Badge tone="warn">炸板 {ladder?.summary?.broken ?? 0}</Badge>
-            </>
-          }
-        >
-          {data?.ladder?.ok === false ? (
-            <div className="p-4">
-              <Degraded error={data.ladder.error} />
-            </div>
-          ) : !ladder?.available ? (
-            <div className="p-4">
-              <Degraded error={ladder?.reason} />
-            </div>
-          ) : (
-            <div className="max-h-[430px] overflow-y-auto">
-              <table className="w-full text-[12px]">
-                <thead className="sticky top-0 bg-muted/60 z-10">
-                  <tr className="text-[10px] text-muted-foreground text-left">
-                    <th className="font-semibold px-3.5 py-2">板位</th>
-                    <th className="font-semibold px-3.5 py-2">名称</th>
-                    <th className="font-semibold px-3.5 py-2">板块</th>
-                    <th className="font-semibold px-3.5 py-2">代码</th>
-                    <th className="font-semibold px-3.5 py-2 text-right">涨幅</th>
-                    <th className="font-semibold px-3.5 py-2 text-right">状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(ladder?.ladder ?? []).flatMap((tier) =>
-                    tier.stocks.map((s) => (
-                      <tr key={`${s.code}-${s.boards}`} className="border-t hover:bg-muted/30">
-                        <td className="px-3.5 py-1.5">
-                          <span
-                            className={cn(
-                              "inline-grid place-items-center min-w-[26px] h-[20px] px-1.5 rounded font-mono text-[10.5px] font-bold",
-                              s.boards >= 4
-                                ? "bg-red-500 text-white"
-                                : s.boards === 3
-                                  ? "bg-orange-500 text-white"
-                                  : s.boards === 2
-                                    ? "bg-amber-50 text-amber-700 border border-amber-200"
-                                    : "bg-muted text-muted-foreground border border-border",
-                            )}
-                          >
-                            {s.boards > 1 ? `${s.boards}板` : "首板"}
-                          </span>
-                        </td>
-                        <td className="px-3.5 py-1.5 font-semibold truncate">{s.name}</td>
-                        <td className="px-3.5 py-1.5 text-muted-foreground truncate">{s.sector}</td>
-                        <td className="px-3.5 py-1.5 font-mono text-[11px] text-muted-foreground">{s.code}</td>
-                        <td className={cn("px-3.5 py-1.5 text-right font-mono tabular-nums", pctCls(s.pct))}>
-                          {fmtPct(s.pct)}
-                        </td>
-                        <td className="px-3.5 py-1.5 text-right">
-                          {s.status === "promoted" ? (
-                            <Badge tone="danger">晋级</Badge>
-                          ) : s.status === "broken" ? (
-                            <Badge tone="warn">炸板</Badge>
-                          ) : (
-                            <Badge>待定</Badge>
-                          )}
-                        </td>
-                      </tr>
-                    )),
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Panel>
-
+      {/* ⑥ 涨停梯队卡：2026-12-20 起下线，不再展示（此前标题为「涨停梯队 · <日期> 晋级结果」）。
+          晋级/炸板等梯队统计仍保留在顶部次级指标条里，不受影响。 */}
+      <ModuleSection id="attack" api={moduleApi} hasTable>
+      {/* ================= ⑥.5 板块进攻顺序 ================= */}
         <Panel
           title="板块进攻顺序"
           icon={Target}
           hint={`东财涨停池聚合 · 共 ${attack?.sector_count ?? attack?.sectors?.length ?? 0} 个板块`}
-          className="xl:col-span-5"
           action={<Badge tone="accent">主线 {mainSectors} 个</Badge>}
         >
           {data?.attack?.ok === false ? (
@@ -1988,57 +1802,57 @@ export function Workbench() {
           ) : !(attack?.sectors ?? []).length ? (
             <div className="p-6 text-center text-[12px] text-muted-foreground">暂无板块数据</div>
           ) : (
-            <div className="max-h-[430px] overflow-y-auto">
-              {(attack?.sectors ?? []).slice(0, 14).map((s, i) => {
-                const lead = s.leaders?.[0];
-                return (
-                  <div
-                    key={s.sector}
-                    className="flex items-center gap-2.5 px-3.5 py-2 border-b last:border-b-0 hover:bg-muted/30"
-                  >
-                    <span
-                      className={cn(
-                        "font-mono text-[11px] w-4 shrink-0",
-                        i < 3 ? "text-orange-600 font-bold" : "text-muted-foreground",
-                      )}
-                    >
-                      {String(i + 1).padStart(2, "0")}
-                    </span>
-                    <span className="text-[12.5px] font-semibold min-w-[96px] inline-flex items-center">
-                      {s.sector}
-                      {s.main_candidate && (
-                        <span className="ml-1.5 text-[9px] font-bold text-orange-700 bg-orange-50 border border-orange-200 px-1 py-px rounded">
-                          主线
-                        </span>
-                      )}
-                    </span>
-                    <span className="font-mono text-[10.5px] text-muted-foreground bg-muted border border-border px-1.5 py-0.5 rounded shrink-0">
-                      {s.count} 家
-                    </span>
-                    <span className="font-mono text-[11px] text-blue-600 shrink-0">首封 {s.t_first}</span>
-                    <span className="ml-auto text-[11px] text-muted-foreground truncate">
-                      {lead && (
-                        <>
-                          <span className="font-semibold text-foreground mr-1">{lead.name}</span>
-                          <span className={pctCls(lead.zdp)}>{fmtPct(lead.zdp)}</span>
-                        </>
-                      )}
-                    </span>
-                  </div>
-                );
-              })}
+            <div className="max-h-[430px] overflow-y-auto overflow-x-auto">
+              <table className="text-[12px]">
+                <tbody>
+                  {(attack?.sectors ?? []).map((s, i) => {
+                    const lead = s.leaders?.[0];
+                    return (
+                      <tr key={s.sector} className="border-b last:border-b-0 hover:bg-muted/30">
+                        <td className={cn("pl-3.5 pr-1.5 py-2 w-[26px] font-mono text-[11px]", i < 3 ? "text-orange-600 font-bold" : "text-muted-foreground")}>
+                          {String(i + 1).padStart(2, "0")}
+                        </td>
+                        <td className="px-1.5 py-2 whitespace-nowrap min-w-[60px]">
+                          <span className="text-[12.5px] font-semibold inline-flex items-center">
+                            {s.sector}
+                            {s.main_candidate && (
+                              <span className="ml-1.5 text-[9px] font-bold text-orange-700 bg-orange-50 border border-orange-200 px-1 py-px rounded">
+                                主线
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td className="px-1.5 py-2 whitespace-nowrap col-wide2">
+                          <span className="font-mono text-[10.5px] text-muted-foreground bg-muted border border-border px-1.5 py-0.5 rounded">
+                            {s.count} 家
+                          </span>
+                        </td>
+                        <td className="px-1.5 py-2 font-mono text-[11px] text-blue-600 whitespace-nowrap col-wide2">首封 {s.t_first}</td>
+                        <td className="pl-1.5 pr-3.5 py-2 text-[11px] text-muted-foreground whitespace-nowrap col-narrow">
+                          {lead && (
+                            <>
+                              <span className="font-semibold text-foreground mr-1">{lead.name}</span>
+                              <span className={pctCls(lead.zdp)}>{fmtPct(lead.zdp)}</span>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </Panel>
-      </div>
 
       </ModuleSection>
-      <ModuleSection id="watchlist" api={moduleApi}>
+      <ModuleSection id="watchlist" api={moduleApi} hasTable>
       {/* ================= ⑦ 自选观察池（通栏紧凑表） ================= */}
       <Panel
         title="自选观察池"
         icon={Crosshair}
         hint={`${observations.length} 只 · 非持仓 · 盘中均线 / 量比 / 均价偏离`}
+        className="w-full"
         action={
           <>
             <Badge>非持仓</Badge>
@@ -2052,30 +1866,26 @@ export function Workbench() {
             <Degraded error="观察池为空" />
           </div>
         ) : (
-          <table className="w-full min-w-[980px] text-[12px]">
+          <table className="text-[12px]">
             <thead className="bg-muted/60">
               <tr className="text-[10px] text-muted-foreground text-left">
-                <th className="font-semibold px-3 py-2 w-[150px]">名称 / 代码</th>
-                <th className="font-semibold px-2 py-2 text-right w-[62px]">现价</th>
-                <th className="font-semibold px-2 py-2 text-right w-[62px]">当日</th>
-                <th className="font-semibold px-2 py-2 w-[82px]">均线状态</th>
-                <th className="font-semibold px-2 py-2 w-[158px]">MA5 / MA20</th>
-                <th className="font-semibold px-2 py-2 text-right w-[58px]">RSI14</th>
-                <th className="font-semibold px-2 py-2 text-right w-[46px]">量比</th>
-                <th className="font-semibold px-2 py-2 text-right w-[62px]">均价偏离</th>
-                <th className="font-semibold px-2 py-2 w-[110px]">区间位置</th>
-                <th className="font-semibold px-2 py-2 w-[130px]">信号</th>
+                <th className="font-semibold px-3 py-2">名称 / 代码</th>
+                <th className="font-semibold px-2 py-2 text-right">现价</th>
+                <th className="font-semibold px-2 py-2 text-right">当日</th>
+                <th className="font-semibold px-2 py-2">均线状态</th>
+                <th className="font-semibold px-2 py-2 text-right">量比</th>
+                <th className="font-semibold px-2 py-2 text-right col-wide">均价偏离</th>
+                <th className="font-semibold px-2 py-2 col-mid">信号</th>
               </tr>
             </thead>
             <tbody>
               {observations.map((o) => {
                 const ind = indicators[o.code];
                 const ma = maState(o.price, ind);
-                const rsi = rsiState(ind);
                 const stat = alertStats?.per_stock?.[o.code];
                 return (
                   <tr key={o.code} className="border-t hover:bg-muted/30">
-                    <td className="px-3 py-2">
+                    <td className="px-3 py-2 min-w-[88px]">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
                           className={cn(
@@ -2087,8 +1897,10 @@ export function Workbench() {
                                 : "bg-muted-foreground/30",
                           )}
                         />
-                        <span className="text-[12.5px] font-semibold truncate">{o.name}</span>
-                        <span className="font-mono text-[9.5px] text-muted-foreground shrink-0">{o.code}</span>
+                        <span className="leading-tight">
+                          <span className="block text-[12.5px] font-semibold whitespace-nowrap">{o.name}</span>
+                          <span className="block font-mono text-[9.5px] text-muted-foreground whitespace-nowrap">{o.code}</span>
+                        </span>
                       </div>
                     </td>
                     <td className="px-2 py-2 text-right font-mono text-[13px] font-bold tabular-nums">
@@ -2102,22 +1914,13 @@ export function Workbench() {
                         {ma.text}
                       </span>
                     </td>
-                    <td className="px-2 py-2">
-                      <MaCells price={o.price} ind={ind} rows={MA_ROWS_SHORT} />
-                    </td>
-                    <td className={cn("px-2 py-2 text-right font-mono text-[11.5px] font-semibold tabular-nums whitespace-nowrap", toneText(rsi.tone))}>
-                      {rsi.text}
-                    </td>
                     <td className="px-2 py-2 text-right font-mono text-[11.5px] tabular-nums text-muted-foreground">
                       {fmtNum(ind?.volume_ratio)}
                     </td>
-                    <td className={cn("px-2 py-2 text-right font-mono text-[11.5px] font-semibold tabular-nums", pctCls(ind?.price_vs_vwap))}>
+                    <td className={cn("px-2 py-2 text-right font-mono text-[11.5px] font-semibold tabular-nums col-wide", pctCls(ind?.price_vs_vwap))}>
                       {fmtPct(ind?.price_vs_vwap)}
                     </td>
-                    <td className="px-2 py-2">
-                      <RangeBar ind={ind} />
-                    </td>
-                    <td className="px-2 py-2">
+                    <td className="px-2 py-2 col-mid">
                       <SignalChips
                         tags={alertStats?.per_stock?.[o.code]?.types ?? []}
                         max={2}
@@ -2133,7 +1936,7 @@ export function Workbench() {
       </Panel>
 
       </ModuleSection>
-      <ModuleSection id="changes" api={moduleApi}>
+      <ModuleSection id="changes" api={moduleApi} hasTable>
       {/* ================= ⑦.5 全市场盘口异动（东财官方 22 类标签） ================= */}
       <ChangesPanel
         data={changes}
@@ -2143,7 +1946,7 @@ export function Workbench() {
       />
 
       </ModuleSection>
-      <ModuleSection id="gainers" api={moduleApi}>
+      <ModuleSection id="gainers" api={moduleApi} hasTable>
       {/* ================= ⑦.6 实时涨幅猎手 ================= */}
       <GainersPanel
         data={gainers}
@@ -2153,14 +1956,12 @@ export function Workbench() {
       />
 
       </ModuleSection>
-      <ModuleSection id="intraday" api={moduleApi}>
-      {/* ================= ⑧ 盘中异动 + 实时成交额榜 ================= */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
+      <ModuleSection id="movers" api={moduleApi} hasTable>
+      {/* ================= ⑧ 盘中异动 ================= */}
         <Panel
           title="盘中异动"
           icon={Activity}
           hint={`${movers?.minutes ?? 3} 分钟 ±${movers?.threshold ?? 1.5}%`}
-          className="xl:col-span-5"
           action={<Badge>监控 {movers?.n_codes ?? 0} 只</Badge>}
         >
           {data?.movers?.ok === false ? (
@@ -2178,32 +1979,42 @@ export function Workbench() {
               </div>
             </div>
           ) : (
-            <div className="max-h-[280px] overflow-y-auto">
-              {(movers?.movers ?? []).map((m, i) => (
-                <div key={`${m.code}-${i}`} className="flex items-center gap-2.5 px-3.5 py-2 border-b last:border-b-0">
-                  {m.pct != null && m.pct >= 0 ? (
-                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-red-500" />
-                  ) : (
-                    <ArrowDownRight className="h-3.5 w-3.5 shrink-0 text-green-600" />
-                  )}
-                  <span className="text-[12px] font-semibold truncate">{m.name}</span>
-                  <span className="font-mono text-[9.5px] text-muted-foreground shrink-0">{m.code}</span>
-                  {m.kind && <Badge tone="warn">{m.kind}</Badge>}
-                  <span className="ml-auto font-mono text-[12px] font-semibold tabular-nums">{fmtNum(m.price)}</span>
-                  <span className={cn("font-mono text-[12px] font-semibold tabular-nums", pctCls(m.pct))}>
-                    {fmtPct(m.pct)}
-                  </span>
-                </div>
-              ))}
+            <div className="max-h-[280px] overflow-y-auto overflow-x-auto">
+              <table className="text-[12px]">
+                <tbody>
+                  {(movers?.movers ?? []).map((m, i) => (
+                    <tr key={`${m.code}-${i}`} className="border-b last:border-b-0 hover:bg-muted/30">
+                      <td className="pl-3.5 pr-1.5 py-1.5 w-[16px]">
+                        {m.pct != null && m.pct >= 0 ? (
+                          <ArrowUpRight className="h-3.5 w-3.5 text-red-500" />
+                        ) : (
+                          <ArrowDownRight className="h-3.5 w-3.5 text-green-600" />
+                        )}
+                      </td>
+                      <td className="px-1.5 py-1.5 leading-tight whitespace-nowrap min-w-[60px]">
+                        <span className="block font-semibold">{m.name}</span>
+                        <span className="block font-mono text-[9.5px] text-muted-foreground">{m.code}</span>
+                      </td>
+                      <td className="px-1.5 py-1.5 whitespace-nowrap">{m.kind && <Badge tone="warn">{m.kind}</Badge>}</td>
+                      <td className="px-1.5 py-1.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap">{fmtNum(m.price)}</td>
+                      <td className={cn("pl-1.5 pr-3.5 py-1.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap", pctCls(m.pct))}>
+                        {fmtPct(m.pct)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </Panel>
+      </ModuleSection>
 
+      <ModuleSection id="volume" api={moduleApi} hasTable>
+      {/* ================= ⑨ 实时成交额榜 ================= */}
         <Panel
           title="实时成交额榜"
           icon={Flame}
           hint={`当日累计成交额 · ${volume?.as_of ?? ""}`}
-          className="xl:col-span-7"
           action={<Badge tone={isLive ? "accent" : "muted"}>{isLive ? "盘中实时" : "收盘快照"}</Badge>}
         >
           {data?.volume_rank?.ok === false ? (
@@ -2219,39 +2030,32 @@ export function Workbench() {
               <div className="mt-1 text-[10.5px] text-muted-foreground/70">实时行情源未返回数据，稍后自动重试</div>
             </div>
           ) : (
-            <div className="max-h-[280px] overflow-y-auto">
-              {volume!.stocks.slice(0, 14).map((s, i) => {
-                const amt = normalizeAmount(s);
-                const maxAmt = normalizeAmount(volume!.stocks[0]) || 1;
-                const w = amt ? Math.max(4, (amt / maxAmt) * 100) : 0;
-                return (
-                  <div key={s.code ?? i} className="flex items-center gap-2.5 px-3.5 py-[7px] border-b last:border-b-0">
-                    <span className="font-mono text-[10.5px] text-muted-foreground w-4 shrink-0">
-                      {String(i + 1).padStart(2, "0")}
-                    </span>
-                    <span className="text-[12px] font-semibold truncate w-[92px]">{s.name}</span>
-                    {s.industry && (
-                      <span className="text-[9.5px] text-muted-foreground truncate max-w-[72px]">{s.industry}</span>
-                    )}
-                    <span className="flex-1 h-[6px] rounded-full bg-muted overflow-hidden min-w-[40px]">
-                      <span
-                        className="block h-full rounded-full bg-gradient-to-r from-orange-400/70 to-orange-500"
-                        style={{ width: `${w}%` }}
-                      />
-                    </span>
-                    <span className="font-mono text-[11px] text-muted-foreground shrink-0 tabular-nums w-[52px] text-right">
-                      {fmtAmt(amt)}
-                    </span>
-                    <span className={cn("font-mono text-[11.5px] font-semibold tabular-nums shrink-0 w-[56px] text-right", pctCls(s.pct))}>
-                      {fmtPct(s.pct)}
-                    </span>
-                  </div>
-                );
-              })}
+            <div className="max-h-[280px] overflow-y-auto overflow-x-auto">
+              <table className="text-[12px]">
+                <tbody>
+                  {volume!.stocks.slice(0, 14).map((s, i) => {
+                    const amt = normalizeAmount(s);
+                    return (
+                      <tr key={s.code ?? i} className="border-b last:border-b-0 hover:bg-muted/30">
+                        <td className="pl-2 pr-1 py-[7px] w-[18px] font-mono text-[10.5px] text-muted-foreground">
+                          {String(i + 1).padStart(2, "0")}
+                        </td>
+                        <td className="px-1.5 py-[7px] font-semibold whitespace-nowrap min-w-[56px]">{s.name}</td>
+                        <td className="px-1.5 py-[7px] text-[9.5px] text-muted-foreground whitespace-nowrap col-mid">{s.industry}</td>
+                        <td className="px-1.5 py-[7px] text-right font-mono text-[11px] text-muted-foreground tabular-nums whitespace-nowrap">
+                          {fmtAmt(amt)}
+                        </td>
+                        <td className={cn("pl-1.5 pr-2 py-[7px] text-right font-mono text-[11.5px] font-semibold tabular-nums whitespace-nowrap", pctCls(s.pct))}>
+                          {fmtPct(s.pct)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </Panel>
-      </div>
       </ModuleSection>
       </ModuleDndContext>
       </div>

@@ -8,6 +8,10 @@
     <!-- Fonts are self-hosted via @fontsource (imported in src/main.tsx) so no
          external font CDN is contacted — see VT-006 / the CSP font-src policy. -->
     <meta name="description" content="Vibe-Trading — vibe trading with your professional financial agent team. Natural-language finance research, backtesting, swarm workflows, document reading, and multi-market analysis." />
+    <!-- index.html 本身不能被缓存：它引用带 hash 的 JS chunk，
+         若浏览器缓存了旧 index.html，就会一直跑旧版 JS（曾出现布局改动不生效）。 -->
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
   </head>
   <body class="min-h-screen bg-background text-foreground antialiased">
     <div id="root"></div>

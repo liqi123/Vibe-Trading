@@ -100,6 +100,63 @@
 /* RTL: mirror directional icons (chevrons, arrows) automatically */
 [dir="rtl"] .rtl\:flip-x { transform: scaleX(-1); }
 
+/* ---------------- 工作台模块布局 ----------------
+   自由布局：flex + 像素宽度。
+   每张卡的宽度由「自动排版引擎」按表格内容的真实宽度算出来（--wb-w，单位 px），
+   见 components/workbench/autoLayout.ts：
+     · 表格按 max-content 排版 → 每列宽度 = 该列最长文字的宽度（列适应文字长度）
+     · 卡片宽度 = 表格实际渲染宽度 + 卡片自身 padding/border（容器宽度和列表一致）
+     · 排内剩余宽度全给接收卡（第二排=盘中异动、第一排=我的持仓），
+       接收卡多出来的宽度灌进它的「名称列」，其余列不动 → 列与列之间没有空气
+   窄卡片装不下全部列时，由 data-hide 逐档隐藏次要列（见下），绝不裁切内容。 */
+.wb-modules { display: flex; flex-wrap: wrap; align-items: flex-start; }
+.wb-modules > [data-module] {
+  flex: 0 0 auto;
+  width: var(--wb-w, auto);
+  max-width: 100%;
+}
+.wb-modules > [data-module] { container-type: inline-size; }
+/* 表格按内容宽度排版（列自适应文字长度）。
+   table 默认 width:auto → 浏览器按内容收缩，但若卡片比表格宽就会在右边留白；
+   若改成 width:100% 又会把多出来的宽度摊到每一列 → 列与列之间出现大片空气
+   （用户截图箭头指的「通信设备」和「164.7亿」之间那段）。
+   max-content = 每列取该列最长文字的宽度，既不摊开也不压缩。 */
+.wb-modules table { width: max-content; }
+/* 模块右上角的操作把手（拖动/缩放）浮在卡片上，给 Panel 标题栏右侧留出空间，
+   否则标题/hint/action 会被把手压住。
+   窄卡片（1/6 宽 ≈240px）标题+badge 放不下 → 允许换行，避免 action 被裁掉。 */
+.wb-modules > [data-module] > section > header {
+  padding-right: 3.5rem;
+  flex-wrap: wrap;
+  row-gap: 0.25rem;
+}
+/* 列显隐：由自动排版引擎按「卡片实际可用宽度」实测决定（data-hide="wide mid"）。
+   弃用固定 px 容器查询 —— 阈值是全局的，而各卡列宽差异极大（涨幅猎手「竞价」列
+   只需 36px、成交额榜「行业」列只需 56px，却都被 380px 的阈值挡住），
+   结果就是「藏了列却空着一大块」。改成阈值随内容走：
+   卡片装不下 → 依次丢弃 wide(次要明细) → mid → wide2 → narrow。 */
+.wb-modules > [data-module][data-hide~="wide"] .col-wide { display: none; }
+.wb-modules > [data-module][data-hide~="mid"] .col-mid { display: none; }
+.wb-modules > [data-module][data-hide~="wide2"] .col-wide2 { display: none; }
+.wb-modules > [data-module][data-hide~="narrow"] .col-narrow { display: none; }
+/* 窄卡片（≤310px）：压缩单元格内边距，避免表格横向溢出。
+   本规则不加 @layer，优先级高于 Tailwind 的 px-* 工具类。
+   ⚠️ 注意：这条规则会让「表格自然宽度」随卡片宽度变化（测量时窄 → 排好后宽 → 宽度对不上，
+   表格溢出卡片）。所以只在**手动模式**下生效：自动模式由引擎按内容宽度定死卡片宽度，
+   表格不会被压缩，也就不存在这个自反馈。 */
+.wb-modules[data-manual="1"] > [data-module] { container-type: inline-size; }
+@container (max-width: 310px) {
+  .wb-modules[data-manual="1"] table th,
+  .wb-modules[data-manual="1"] table td {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+}
+/* 窄屏：一律单列通栏（--wb-span 在 xl 以下失效） */
+@media (max-width: 1279px) {
+  .wb-modules > [data-module] { grid-column: span 30; }
+}
+
 /* ---------------- 盯盘工作台 · 一屏模式 ----------------
    8 个模块铺进 4×2 固定网格，每个模块限高、详情在模块内滚动；
    页面本身不滚动。用于「一眼扫全」的盯盘场景。 */
@@ -111,31 +168,46 @@
 }
 body:has(.wb-onescreen) main { overflow: hidden; }
 
+/* 一屏视图：与自由布局同一套「自动排版引擎」像素宽度（--wb-w）：
+   表格卡宽度 = 表格实际宽度，剩余宽度灌进接收卡（第二排=盘中异动），
+   flex 换行 + 两行等高填满剩余视口。 */
 .wb-onescreen .wb-grid {
   flex: 1 1 auto;
   min-height: 0;
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  grid-auto-rows: minmax(0, 1fr);
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  align-items: stretch;
   gap: 8px;
 }
-/* 7 个模块：第一排 4 个各占 3/12，第二排 3 个各占 4/12，铺满两行 */
-.wb-onescreen .wb-grid > [data-module] { grid-column: span 3; }
-.wb-onescreen .wb-grid > [data-module]:nth-child(n + 5) { grid-column: span 4; }
 .wb-onescreen .wb-grid > [data-module] {
-  width: auto !important;
-  height: 100%;
+  flex: 0 0 auto;
+  width: var(--wb-w, auto) !important;
+  max-width: 100% !important;
+  height: calc((100% - 8px) / 2);
   min-height: 0;
-  min-width: 0;
+  min-width: 0 !important;
   overflow: hidden;
 }
 .wb-onescreen .wb-grid > [data-module] > section { height: 100%; }
-/* 模块内滚动区：一屏模式下让长列表在面板内滚动而非撑破网格 */
 .wb-onescreen .max-h-\[760px\],
 .wb-onescreen .max-h-\[430px\],
 .wb-onescreen .max-h-\[280px\] { max-height: 100% !important; }
 
-@media (max-width: 1200px) {
-  .wb-onescreen .wb-grid > [data-module],
-  .wb-onescreen .wb-grid > [data-module]:nth-child(n + 5) { grid-column: span 6; }
+/* ---------------- 持仓卡片 · 容器查询 ----------------
+   持仓是横向多列（名称/现价/盈亏/均线/MA5-10-20/量比/均价偏离/信号）。
+   卡片宽度可被用户自由缩放（1/3 宽时仅 ~493px），而视口断点（lg/md/xl）看的是
+   屏幕宽度，卡片变窄时断点仍命中 → 列全部显示、内容溢出被截断。
+   改用容器查询：列跟随「卡片自身宽度」显示/隐藏，与拖拽缩放联动。 */
+.hold-cols { container-type: inline-size; }
+/* 默认（窄卡片）：只保留核心列，均线组隐藏 */
+.hold-col-ma,
+.hold-col-vwap { display: none; }
+/* 中等卡片：放开 MA5/10/20 组 */
+@container (min-width: 620px) {
+  .hold-col-ma { display: flex; }
+}
+/* 宽卡片：再放开均价偏离 */
+@container (min-width: 700px) {
+  .hold-col-vwap { display: block; }
 }

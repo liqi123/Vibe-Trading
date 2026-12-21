@@ -1,12 +1,14 @@
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { msUntilNextMarketOpen } from "@/lib/marketSession";
 
 type Alert = { id?: string; ts?: string; level?: string; msg?: string };
 
 export function TechWatchNotifier() {
   const lastId = useRef(localStorage.getItem("tech-watch-last-id") || "");
   const booted = useRef(false);
+  const liveRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     let dead = false;
@@ -21,7 +23,8 @@ export function TechWatchNotifier() {
       inFlight = true;
       try {
         const qs = lastId.current ? `?since_id=${encodeURIComponent(lastId.current)}&limit=50` : "?limit=1";
-        const r = await api.tools.get<{ alerts?: Alert[] }>(`/tech-watch/alerts${qs}`);
+        const r = await api.tools.get<{ alerts?: Alert[]; is_live?: boolean }>(`/tech-watch/alerts${qs}`);
+        if (typeof r.is_live === "boolean") liveRef.current = r.is_live;
         const alerts = Array.isArray(r.alerts) ? r.alerts : [];
         if (!booted.current) {
           const last = alerts[alerts.length - 1];
@@ -46,7 +49,9 @@ export function TechWatchNotifier() {
         /* ignore polling errors */
       }
       inFlight = false;
-      if (!dead) timer = setTimeout(pull, 15000);
+      if (!dead) {
+        timer = setTimeout(pull, liveRef.current === false ? msUntilNextMarketOpen() : 15000);
+      }
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
