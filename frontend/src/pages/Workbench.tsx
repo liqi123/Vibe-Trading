@@ -378,6 +378,15 @@ interface IntradaySeries {
   bars: MinutePoint[];
 }
 
+interface MarketRiskPayload {
+  level: RiskLevel;
+  label: string;
+  action: string;
+  reasons: string[];
+  as_of?: string;
+  live?: boolean;
+}
+
 interface WorkbenchPayload {
   generated_at: string;
   watch_codes: string[];
@@ -411,6 +420,7 @@ interface WorkbenchPayload {
   volume_rank: { ok: boolean; data: VolumeData | null; error?: string };
   gainers: { ok: boolean; data: GainerData | null; error?: string };
   sentiment: { ok: boolean; data: SentimentData | null; error?: string };
+  market_risk?: MarketRiskPayload | null;
 }
 
 const POLL_MS = 15000;
@@ -443,6 +453,129 @@ const fmtAmt = (v?: number | null) => {
   if (v >= 1e4) return `${(v / 1e4).toFixed(0)}万`;
   return String(Math.round(v));
 };
+
+/** 市场风险灯：把指数分时 / 涨跌家数 / 跌停炸板 / 跳水异动合成 绿黄橙红 四级。 */
+type RiskLevel = "green" | "yellow" | "orange" | "red";
+
+interface RiskState {
+  level: RiskLevel;
+  label: string;
+  action: string;
+  reasons: string[];
+}
+
+function computeRisk(
+  indices: IndexQuote[],
+  breadth: SentimentData["intraday"],
+  emotion: EmotionData | null | undefined,
+  changes: ChangesData | null | undefined,
+): RiskState {
+  const idxPct = (kw: string) => indices.find((i) => i.name.includes(kw))?.change_pct ?? null;
+  const sh = idxPct("上证") ?? idxPct("沪") ?? indices[0]?.change_pct ?? null;
+  const cyb = idxPct("创业");
+
+  const upN = breadth?.up ?? null;
+  const dtN = emotion?.dt_count ?? breadth?.limit_down ?? null;
+  const ztN = emotion?.zt_count ?? breadth?.limit_up ?? null;
+  const zbN = emotion?.zb_count ?? null;
+  const breakRate =
+    emotion?.break_rate ?? (ztN != null && zbN != null && ztN + zbN > 0 ? zbN / (ztN + zbN) : null);
+  const diveN = changes?.kinds
+    ? ["高台跳水", "加速下跌"].reduce((s, k) => s + (changes.kinds?.[k] ?? 0), 0)
+    : null;
+
+  const reasons: string[] = [];
+  const push = (cond: boolean, text: string) => {
+    if (cond) reasons.push(text);
+  };
+  push(
+    sh != null && cyb != null && cyb - sh <= -1.5,
+    `权重护盘/成长杀跌（沪${fmtPct(sh)} 创${fmtPct(cyb)}）`,
+  );
+  push(sh != null && sh <= -1.0, `上证 ${fmtPct(sh)}`);
+  push(cyb != null && cyb <= -2.0, `创业板 ${fmtPct(cyb)}`);
+  push(upN != null && upN < 1500, `上涨仅 ${upN} 家`);
+  push(dtN != null && dtN >= 20, `跌停 ${dtN} 家`);
+  if (breakRate != null && breakRate >= 0.45) reasons.push(`炸板率 ${(breakRate * 100).toFixed(0)}%`);
+  push(diveN != null && diveN >= 10, `跳水异动 ${diveN} 只`);
+
+  let level: RiskLevel = "green";
+  if (
+    (sh != null && sh <= -2.0) ||
+    (dtN != null && dtN >= 50) ||
+    (upN != null && upN < 1000) ||
+    (diveN != null && diveN >= 30)
+  ) {
+    level = "red";
+  } else if (
+    (sh != null && sh <= -1.0 && (cyb == null || cyb <= -1.5)) ||
+    (dtN != null && dtN >= 20) ||
+    (breakRate != null && breakRate >= 0.45) ||
+    (upN != null && upN < 1500)
+  ) {
+    level = "orange";
+  } else if (
+    (sh != null && sh <= -0.6) ||
+    (cyb != null && cyb <= -2.0) ||
+    (upN != null && upN < 2000) ||
+    (breakRate != null && breakRate >= 0.4) ||
+    (diveN != null && diveN >= 10)
+  ) {
+    level = "yellow";
+  }
+
+  if (level === "green" && reasons.length === 0) reasons.push("盘面无明显风险信号");
+  const label = { green: "正常", yellow: "预警", orange: "减仓", red: "清弱势" }[level];
+  const action = {
+    green: "可正常做，按计划执行",
+    yellow: "暂停开新仓，持仓守防守位",
+    orange: "砍破位弱票、降仓，不抄急跌",
+    red: "清弱势留最强，等企稳",
+  }[level];
+  return { level, label, action, reasons };
+}
+
+const RISK_TONE: Record<RiskLevel, { dot: string; text: string; bg: string; border: string }> = {
+  green: { dot: "bg-green-500", text: "text-green-700", bg: "bg-green-50", border: "border-green-200" },
+  yellow: { dot: "bg-amber-500", text: "text-amber-700", bg: "bg-amber-50", border: "border-amber-200" },
+  orange: { dot: "bg-orange-500", text: "text-orange-700", bg: "bg-orange-50", border: "border-orange-200" },
+  red: { dot: "bg-red-500", text: "text-red-700", bg: "bg-red-50", border: "border-red-200" },
+};
+
+function RiskLightCard({ risk, live }: { risk: RiskState; live: boolean }) {
+  const tone = RISK_TONE[risk.level];
+  return (
+    <div className="rounded-lg border bg-card px-3 py-1">
+      <div className="flex items-center gap-2">
+        <span
+          className={cn(
+            "h-2.5 w-2.5 rounded-full shrink-0",
+            tone.dot,
+            live && risk.level !== "green" && "animate-pulse",
+          )}
+        />
+        <span className="text-[11px] font-semibold text-muted-foreground tracking-wide whitespace-nowrap">
+          市场风险灯
+        </span>
+        <span className={cn("text-[12px] font-bold whitespace-nowrap", tone.text)}>{risk.label}</span>
+        <span className="ml-auto">
+          <Badge tone={live ? "accent" : "muted"}>{live ? "实时" : "收盘"}</Badge>
+        </span>
+      </div>
+      <div className="mt-0.5 space-y-0.5">
+        <div
+          className={cn("text-[10.5px] leading-tight rounded px-1.5 py-0.5 border truncate", tone.bg, tone.border, tone.text)}
+          title={risk.reasons.join(" · ")}
+        >
+          {risk.reasons.slice(0, 2).join(" · ")}
+        </div>
+        <div className="text-[10px] text-muted-foreground leading-tight truncate" title={risk.action}>
+          → {risk.action}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** 均线状态：现价相对 MA5/MA20/MA60 的位置 → 多头排列 / 空头排列 / 站上 N 条。 */
 type Tone = "up" | "dn" | "am" | "muted";
@@ -1104,6 +1237,8 @@ export function Workbench() {
   // 轮询频率由后端按交易时段给：盘中 10s；非盘中不轮询，只在下一交易时段开盘时唤醒
   const pollMs = useRef(POLL_MS);
   const liveRef = useRef<boolean | null>(null);
+  const poolSigRef = useRef("");
+  const poolRetryTimers = useRef<number[]>([]);
 
   const load = useCallback(async (force = false) => {
     if (inFlight.current) return;
@@ -1117,6 +1252,20 @@ export function Workbench() {
       setLastAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       if (r.session?.poll_ms) pollMs.current = r.session.poll_ms;
       if (typeof r.session?.is_live === "boolean") liveRef.current = r.session.is_live;
+      // 自选池成员/分类变化：后端正在后台重算指标与分时，短延迟补拉几次把新票补齐
+      const poolSig = (r.pool?.data?.positions ?? [])
+        .map((p) => `${p.code}:${p.category}`)
+        .sort()
+        .join("|");
+      if (poolSigRef.current && poolSigRef.current !== poolSig) {
+        poolRetryTimers.current.forEach((t) => window.clearTimeout(t));
+        poolRetryTimers.current = [4000, 10000, 20000].map((ms) =>
+          window.setTimeout(() => {
+            void load();
+          }, ms),
+        );
+      }
+      poolSigRef.current = poolSig;
     } catch (e) {
       setErr(e instanceof Error ? e.message : "加载失败");
     } finally {
@@ -1138,6 +1287,31 @@ export function Workbench() {
     };
   }, [load]);
 
+  // 自选股页增删/改分类后：切回标签页 / 窗口聚焦 / 收到跨标签页广播时立刻重拉，
+  // 保证「我的持仓」「自选观察池」与自选股一致（盘后原本不轮询，靠这些事件触发）
+  useEffect(() => {
+    const refresh = () => {
+      void load();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "watchlist:changed") refresh();
+    };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("watchlist:changed", refresh);
+    window.addEventListener("storage", onStorage);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("watchlist:changed", refresh);
+      window.removeEventListener("storage", onStorage);
+      document.removeEventListener("visibilitychange", onVisible);
+      poolRetryTimers.current.forEach((t) => window.clearTimeout(t));
+    };
+  }, [load]);
+
   const session = data?.session;
   const isLive = !!session?.is_live;
   const indices = data?.indices?.data?.indices ?? [];
@@ -1153,6 +1327,11 @@ export function Workbench() {
   const volume = data?.volume_rank?.data;
   const gainers = data?.gainers?.data;
   const breadth = data?.sentiment?.data?.intraday;
+  const localRisk = useMemo(
+    () => computeRisk(indices, breadth, emotion, changes),
+    [indices, breadth, emotion, changes],
+  );
+  const risk: RiskState = data?.market_risk ?? localRisk;
   const indicators = data?.indicators?.data ?? {};
   const intradayRaw = data?.intraday?.data;
 
@@ -1183,10 +1362,12 @@ export function Workbench() {
   /** 技术信号流：全部告警按时间倒序拉平，每条带个股名（不再按个股分栏）。 */
   const signalFeed = useMemo(() => {
     const nameOf = (code?: string) =>
-      (code ? holdings.find((h) => h.code === code)?.name : undefined) ??
-      (code ? observations.find((o) => o.code === code)?.name : undefined) ??
-      code ??
-      "—";
+      code === "MARKET"
+        ? "市场"
+        : ((code ? holdings.find((h) => h.code === code)?.name : undefined) ??
+           (code ? observations.find((o) => o.code === code)?.name : undefined) ??
+           code ??
+           "—");
     return alerts
       .map((a) => ({ ...a, stockName: nameOf(a.code) }))
       .sort((x, y) => String(y.ts ?? "").localeCompare(String(x.ts ?? "")));
@@ -1336,7 +1517,7 @@ export function Workbench() {
       </div>
 
       {/* ================= 顶部通栏：盘中宽度 + 情绪周期（横跨全屏一行） ================= */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2 shrink-0">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2 shrink-0">
         {/* 盘中宽度 */}
         <div className="rounded-lg border bg-card px-3 py-1">
           <div className="flex items-center gap-2">
@@ -1403,6 +1584,8 @@ export function Workbench() {
             <MiniStat label="封板率" value={emotion?.seal_rate != null ? `${(emotion.seal_rate * 100).toFixed(0)}%` : "—"} tone="text-amber-600" />
           </div>
         </div>
+
+        <RiskLightCard risk={risk} live={isLive} />
 
         {/* 我的持仓 · 等权 */}
         <div className="rounded-lg border bg-card px-3 py-1">

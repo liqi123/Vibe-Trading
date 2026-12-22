@@ -167,6 +167,16 @@ export function Watchlist() {
 
   const fetchInFlight = useRef(false);
 
+  /** 通知盯盘工作台等页面：自选池已变更（同页事件 + 跨标签页 storage 广播） */
+  const notifyWatchlistChanged = () => {
+    try {
+      window.dispatchEvent(new CustomEvent("watchlist:changed"));
+      localStorage.setItem("watchlist:changed", String(Date.now()));
+    } catch {
+      /* ignore */
+    }
+  };
+
   const fetchData = async () => {
     if (fetchInFlight.current) return;
     fetchInFlight.current = true;
@@ -259,7 +269,10 @@ export function Watchlist() {
   const updateSR = async (code: string) => {
     try {
       const r = await api.tools.post<any>("/expectations/update-support-resistance", { code });
-      if (r?.ok) fetchData();
+      if (r?.ok) {
+        fetchData();
+        notifyWatchlistChanged();
+      }
     } catch (e) { /* ignore */ }
   };
 
@@ -271,6 +284,7 @@ export function Watchlist() {
       } catch (e) { /* ignore */ }
     }
     fetchData();
+    notifyWatchlistChanged();
   };
 
   const searchStock = async (q: string) => {
@@ -290,6 +304,7 @@ export function Watchlist() {
       setSearchResults([]);
       setShowAddModal(false);
       fetchData();
+      notifyWatchlistChanged();
     } catch (e) { /* ignore */ }
   };
 
@@ -297,6 +312,7 @@ export function Watchlist() {
     try {
       await api.tools.post<any>("/expectations/remove", { code });
       fetchData();
+      notifyWatchlistChanged();
     } catch (e) { /* ignore */ }
   };
 
@@ -324,6 +340,7 @@ export function Watchlist() {
       });
       setEditingCode(null);
       fetchData();
+      notifyWatchlistChanged();
     } catch (e) { /* ignore */ }
   };
 
@@ -348,6 +365,7 @@ export function Watchlist() {
       });
       setEditingNoteCode(null);
       fetchData();
+      notifyWatchlistChanged();
     } catch (e) { /* ignore */ }
   };
 

@@ -9317,27 +9317,8 @@ def _wb_section(fn, *args, **kwargs) -> dict:
         return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}", "data": None}
 
 
-def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> dict:
-    """组装工作台 payload（真正干活的函数，由后台刷新线程调用）。"""
-    global _workbench_cache, _workbench_cache_time
-    session = _wb_session()
-
-    # ---- 1. 自选池：取一次，后续异动/告警共用 codes ----
-    pool_raw = _wb_section(_wb_fetch_pool)
-    pool_payload = pool_raw.get("data") if pool_raw.get("ok") else None
-    positions = (pool_payload or {}).get("positions") or []
-    # ⚠️ `history`（已平仓历史：买入日/卖出日/盈亏）是**事后复盘数据**，
-    #    盯盘页用不上，按纪律剔除。
-    if isinstance(pool_payload, dict):
-        pool_payload.pop("history", None)
-    watch_codes = [
-        str(p.get("code"))
-        for p in positions
-        if isinstance(p, dict) and p.get("code")
-        and p.get("category") in ("holding", "observation")
-    ]
-
-    # ---- 2. 盘中实时快照（自选池），均线/告警/持仓卡共用同一份报价 ----
+def _wb_overlay_pool_quotes(pool_payload, watch_codes: list[str], session: dict) -> dict:
+    """把自选池条目叠加实时盘口字段（均线/告警/持仓卡共用同一份报价）。"""
     live_quotes = _wb_live_quotes(list(watch_codes))
     if pool_payload and isinstance(pool_payload.get("positions"), list):
         for p in pool_payload["positions"]:
@@ -9360,7 +9341,76 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
             p["high"] = q.get("high") or None
             p["low"] = q.get("low") or None
             p["open"] = q.get("open") or None
-        pool_payload["quotes_as_of"] = session["clock"]
+        pool_payload["quotes_as_of"] = session.get("clock", "")
+    return live_quotes
+
+
+def _wb_pool_watch_codes(positions: list) -> list[str]:
+    """自选池里进入盯盘工作台的代码（持仓 + 观察，候选池不进）。"""
+    return [
+        str(p.get("code"))
+        for p in positions
+        if isinstance(p, dict) and p.get("code")
+        and p.get("category") in ("holding", "observation")
+    ]
+
+
+def _wb_sync_pool_live() -> None:
+    """每次读工作台缓存前，用最新的自选池（expectation_state）覆盖持仓/观察池。
+
+    「自选股」工具随时可能增删/改分类/改成本，「我的持仓」「自选观察池」必须
+    立刻跟它保持一致；池成员或分类变化时触发后台全量重刷（指标/分时/异动
+    都按代码集预先算好）。
+    """
+    cache = _workbench_cache
+    if not isinstance(cache, dict):
+        return
+    try:
+        pool_raw = _wb_section(_wb_fetch_pool)
+        if not pool_raw.get("ok"):
+            return
+        pool_payload = pool_raw.get("data")
+        positions = (pool_payload or {}).get("positions") or []
+        watch_codes = _wb_pool_watch_codes(positions)
+        old_pool = cache.get("pool") or {}
+        old_positions = (old_pool.get("data") or {}).get("positions") if isinstance(old_pool, dict) else None
+        old_sig = sorted(
+            (str(p.get("code")), str(p.get("category") or "holding"))
+            for p in (old_positions or []) if isinstance(p, dict) and p.get("code")
+        )
+        new_sig = sorted(
+            (str(p.get("code")), str(p.get("category") or "holding"))
+            for p in positions if isinstance(p, dict) and p.get("code")
+        )
+        if isinstance(pool_payload, dict):
+            pool_payload.pop("history", None)
+        _wb_overlay_pool_quotes(pool_payload if isinstance(pool_payload, dict) else None,
+                                watch_codes, cache.get("session") or {})
+        cache["pool"] = pool_raw
+        cache["watch_codes"] = watch_codes
+        if old_sig != new_sig:
+            _workbench_refresh_flag.set()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("workbench pool sync failed: %s", exc)
+
+
+def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> dict:
+    """组装工作台 payload（真正干活的函数，由后台刷新线程调用）。"""
+    global _workbench_cache, _workbench_cache_time
+    session = _wb_session()
+
+    # ---- 1. 自选池：取一次，后续异动/告警共用 codes ----
+    pool_raw = _wb_section(_wb_fetch_pool)
+    pool_payload = pool_raw.get("data") if pool_raw.get("ok") else None
+    positions = (pool_payload or {}).get("positions") or []
+    # ⚠️ `history`（已平仓历史：买入日/卖出日/盈亏）是**事后复盘数据**，
+    #    盯盘页用不上，按纪律剔除。
+    if isinstance(pool_payload, dict):
+        pool_payload.pop("history", None)
+    watch_codes = _wb_pool_watch_codes(positions)
+
+    # ---- 2. 盘中实时快照（自选池），均线/告警/持仓卡共用同一份报价 ----
+    live_quotes = _wb_overlay_pool_quotes(pool_payload, watch_codes, session)
 
     # ---- 3. 情绪：恐惧贪婪（收盘口径）+ 盘中宽度（实时涨跌家数）----
     def _fetch_sentiment():
@@ -9569,6 +9619,29 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
         if (ladder_data.get("is_today") or emotion_data.get("is_today"))
         else "close"
     )
+    # ---- 全市场风险灯：合成进 payload + 注入现有告警流 + 盘中橙/红推企业微信 ----
+    try:
+        from src.api.market_risk import (
+            build_market_alert,
+            compute_market_risk,
+            maybe_push_market_risk,
+        )
+
+        _mr_idx = ((payload.get("indices") or {}).get("data") or {}).get("indices") or []
+        _mr_breadth = ((payload.get("sentiment") or {}).get("data") or {}).get("intraday")
+        _mr_emotion = (payload.get("emotion") or {}).get("data")
+        _mr_changes = (payload.get("changes") or {}).get("data")
+        market_risk = compute_market_risk(_mr_idx, _mr_breadth, _mr_emotion, _mr_changes)
+        market_risk["live"] = bool(session.get("is_live"))
+        payload["market_risk"] = market_risk
+        if market_risk["level"] != "green":
+            _ad = (payload.get("alerts") or {}).get("data")
+            if isinstance(_ad, dict):
+                _ad["alerts"] = [build_market_alert(market_risk)] + list(_ad.get("alerts") or [])
+        if session.get("is_live"):
+            maybe_push_market_risk(market_risk, session)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("market_risk failed: %s", exc)
     _workbench_cache = payload
     _workbench_cache_time = time.time()
     return payload
@@ -9636,6 +9709,9 @@ def get_workbench(limit_alerts: int = 40, limit_stocks: int = 12, refresh: bool 
         # 冷启动：后台线程还没跑出第一轮，这里同步构建一次（前端显示加载中）
         payload = _build_workbench_payload(limit_alerts, limit_stocks)
         return _ok(**payload, cached=False, age_seconds=0)
+
+    # 自选股随时可能被增删/改分类：返回前把持仓 + 观察池同步成最新（缓存其余面板）
+    _wb_sync_pool_live()
 
     age = round(time.time() - _workbench_cache_time, 1)
     return _ok(**_workbench_cache, cached=True, age_seconds=age)
