@@ -68,26 +68,29 @@ import { cn } from "@/lib/utils";
 //   保证第二排仍是 36 列（否则一屏视图右侧空一块）。
 // v12：模块集合变了（少 ladder）→ 旧的 v11 持久化数据里的 order/widths 已不适用，
 //   换 key 重置，避免旧宽度把第二排撑不满。
-// v11：宽度语义整体改了（列跨度 → 像素宽度），旧的 v10 数据里混着像素值，
-// 会把一屏模式的网格排布搞乱（列跨度被当成像素宽度后又归一化）→ 直接换 key 重置。
-const STORAGE_KEY = "wb.moduleLayout.v12";
+// v13：默认布局按「高度/宽度均衡」重新分组，旧 v12 顺序不再适用 → 换 key 重置。
+//   第一排（短卡）：我的持仓 + 自选观察池 + 盘中异动 + 实时成交额榜
+//   第二排（长滚动卡）：技术指标监控 + 全市场盘口异动 + 实时涨幅猎手 + 板块进攻顺序
+//   两排模板宽度各自合计 36：16+8+7+5 / 9+10+8+9。
+// v14：第二排技术指标监控调到第一位 → 换 key 重置顺序。
+const STORAGE_KEY = "wb.moduleLayout.v14";
 
 /** 网格总列数。列跨度以「列数」表示，由 CSS 变量 --wb-span 传给 grid-column。 */
 export const GRID_COLS = 36;
 
-/** 宽度档位（36 列基准）：36=通栏 24=2/3 18=半宽 12=1/3 9=1/4 6=1/6；10/8/7/5/4 用于按内容精细分配 */
-export const MODULE_WIDTHS = [36, 24, 18, 12, 10, 9, 8, 7, 6, 5, 4] as const;
+/** 宽度档位（36 列基准）：36=通栏 24=2/3 18=半宽 16=略窄半宽 12=1/3 9=1/4 6=1/6；10/8/7/5/4 用于按内容精细分配 */
+export const MODULE_WIDTHS = [36, 24, 18, 16, 12, 10, 9, 8, 7, 6, 5, 4] as const;
 /** 单个模块的最小列跨度（再窄就没法看了）。 */
 const MIN_SPAN = 3;
 const DEFAULT_WIDTHS: Record<string, number> = {
-  holdings: 18,
-  tech: 9,
-  watchlist: 9,
-  attack: 9,
-  changes: 9,
+  holdings: 16,
+  watchlist: 8,
+  movers: 7,
+  volume: 5,
+  changes: 10,
   gainers: 8,
-  movers: 6,
-  volume: 4,
+  attack: 9,
+  tech: 9,
 };
 /** 模板宽度（自动排版用它分行，避免被用户改坏的当前宽度固化）。 */
 export const DEFAULT_MODULE_WIDTHS = DEFAULT_WIDTHS;
@@ -111,13 +114,13 @@ export interface ModuleLayout {
 
 export const DEFAULT_MODULE_IDS = [
   "holdings",
-  "tech",
   "watchlist",
   "movers",
+  "volume",
+  "tech",
   "changes",
   "gainers",
   "attack",
-  "volume",
 ] as const;
 
 /**

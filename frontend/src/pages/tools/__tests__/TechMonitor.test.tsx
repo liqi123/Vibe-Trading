@@ -72,7 +72,7 @@ describe("TechMonitor", () => {
 
     render(<TechMonitor />);
 
-    expect(await screen.findByText(/未添加股票/)).toBeInTheDocument();
+    expect(await screen.findByText(/自选股暂无持仓股/)).toBeInTheDocument();
     await waitFor(() => expect(localStorage.getItem("tech_monitor_codes")).toBe("[]"));
     expect(screen.queryByText("测试股")).not.toBeInTheDocument();
   });
@@ -423,35 +423,34 @@ describe("TechMonitor", () => {
     expect(screen.getByText("布林3倍标准差做T（MA20±2/3σ·放量/底背离过滤）")).not.toBeVisible();
   });
 
-  it("rolls back a pool change and reports a server-side write failure", async () => {
-    localStorage.setItem("tech_monitor_codes", JSON.stringify(["sz300136"]));
+  it("reads the monitored pool from watchlist holdings without manual editing", async () => {
     configureApi(["sz300136"], { available: true, items: [{ ...stock }] });
-    vi.mocked(api.tools.post).mockResolvedValueOnce({ ok: false, detail: "写入失败" });
     render(<TechMonitor />);
 
     expect(await screen.findAllByText("测试股")).not.toHaveLength(0);
-    fireEvent.click(screen.getByTitle("移除 测试股"));
-
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("监控池保存失败：写入失败"));
-    expect(screen.getAllByText("sz300136")).not.toHaveLength(0);
-    expect(JSON.parse(localStorage.getItem("tech_monitor_codes") || "[]")).toEqual(["sz300136"]);
+    expect(screen.getByText(/自动同步自选股持仓股 1 只/)).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "搜索并添加监控股票" })).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/移除/)).not.toBeInTheDocument();
+    expect(api.tools.post).not.toHaveBeenCalledWith("/tech-watch/pool", expect.anything());
   });
 
-  it("supports choosing a stock suggestion with the keyboard", async () => {
-    configureApi([]);
+  it("syncs monitored stocks when watchlist holdings change", async () => {
+    configureApi(["sz300136"], { available: true, items: [{ ...stock }] });
     render(<TechMonitor />);
-    const input = screen.getByRole("combobox", { name: "搜索并添加监控股票" });
+    expect(await screen.findByText(/自动同步自选股持仓股 1 只/)).toBeInTheDocument();
 
-    fireEvent.change(input, { target: { value: "测试" } });
-    expect(await screen.findByRole("option", { name: /测试股/ })).toBeInTheDocument();
-    fireEvent.keyDown(input, { key: "ArrowDown" });
-    expect(input).toHaveAttribute("aria-activedescendant", "tech-monitor-stock-option-0");
-    fireEvent.keyDown(input, { key: "Enter" });
+    vi.mocked(api.tools.get).mockImplementation(async (path) => {
+      if (path === "/tech-watch/pool") {
+        return { codes: ["sz300136", "sz002268"], holdings: ["sz300136", "sz002268"], source: "holdings" } as never;
+      }
+      if (path.startsWith("/vibe/stats/tech-monitor")) return { available: true, items: [{ ...stock }] } as never;
+      if (path.startsWith("/tech-watch/alerts")) return { alerts: [] } as never;
+      if (path.startsWith("/vibe/stats/entry-a-alerts")) return { available: true, items: [] } as never;
+      return {} as never;
+    });
+    fireEvent(window, new Event("watchlist:changed"));
 
-    await waitFor(() => expect(api.tools.post).toHaveBeenCalledWith(
-      "/tech-watch/pool",
-      { codes: ["sz300136"] },
-    ));
+    expect(await screen.findByText(/自动同步自选股持仓股 2 只/)).toBeInTheDocument();
   });
 
   it("keeps the last successful snapshot visible and labels it after a refresh failure", async () => {

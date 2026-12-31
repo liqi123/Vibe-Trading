@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Activity, ChevronRight, Loader2, Plus, RefreshCw, X } from "lucide-react";
-import { toast } from "sonner";
+import { Activity, ChevronRight, Loader2, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { msUntilNextMarketOpen } from "@/lib/marketSession";
 import { cn } from "@/lib/utils";
@@ -256,6 +255,16 @@ interface ConsensusPanel {
   disclaimer: string;
 }
 
+interface FundFlow {
+  time: string;
+  main: number | null;
+  main_pct: number | null;
+  super: number | null;
+  large: number | null;
+  mid: number | null;
+  small: number | null;
+}
+
 interface MainCost {
   vwap: number | null;
   obv: number | null;
@@ -305,6 +314,7 @@ interface TechItem {
   HIGH52_POS?: number | null;
   MARKET_REGIME?: number | null;
   MAIN_COST?: MainCost | null;
+  FUND_FLOW?: FundFlow | null;
   price: number;
   pct: number | null;
   MA5: number | null;
@@ -403,7 +413,6 @@ interface EntryAItem {
   events?: EntryAEvent[];
 }
 
-const DEFAULT_CODES = ["sz300136", "sz002585"];
 const CODES_STORAGE_KEY = "tech_monitor_codes";
 const isSellAlertExempt = (code: string, name: string) =>
   /^(?:sz)?002268$/i.test(code) || name.includes("电科网安");
@@ -413,8 +422,10 @@ const isSellOrStopAlert = (...values: Array<string | undefined>) =>
 const actionReminderKind = (...values: Array<string | undefined>): "buy" | "sell" | "t0" | null => {
   const text = values.filter(Boolean).join(" ");
   if (isSellOrStopAlert(text)) return "sell";
-  if (/做T|正T|倒T|低吸|高抛/.test(text)) return "t0";
-  if (/买入|买点|买|开仓|可以买|强买|金叉|超卖/.test(text)) return "buy";
+  // 状态穿越提醒不等于买卖点（关键位/MA/MACD/BOLL等）
+  if (/【提醒[·】]|状态提醒|仅为.*提醒|不单独作为买卖点/.test(text)) return null;
+  if (/做T|正T|倒T/.test(text)) return "t0";
+  if (/买入|买点|开仓|可以买|强买|超卖|低吸机会/.test(text)) return "buy";
   return null;
 };
 // 与后端 data.tencent_quotes.MARKET_PREFIX 一致：6/5/9→sh，8→bj，0/3→sz
@@ -433,16 +444,23 @@ const loadCodes = (): string[] => {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
         const ok = parsed.map((c) => normalizeCode(String(c))).filter((c): c is string => !!c);
-        return [...new Set(ok)];  // 允许空列表（用户可全部删掉）
+        return [...new Set(ok)];  // 允许空列表
       }
     }
-  } catch { /* localStorage 不可用则回退默认 */ }
-  return [...DEFAULT_CODES];
+  } catch { /* localStorage 不可用则回退空池 */ }
+  return [];
 };
 const pctCls = (p?: number | null): string =>
   p == null ? "" : p > 0 ? "text-red-500" : p < 0 ? "text-green-500" : "";
 const fmt = (v: number | null | undefined, nd = 3) =>
   v == null ? "—" : v.toFixed(nd);
+const fmtFlow = (v: number | null | undefined) => {
+  if (v == null) return "—";
+  const a = Math.abs(v);
+  if (a >= 1e8) return `${(a / 1e8).toFixed(2)}亿`;
+  if (a >= 1e4) return `${(a / 1e4).toFixed(0)}万`;
+  return `${a.toFixed(0)}`;
+};
 const posCls = (pos: string | null) =>
   pos === "下方" || pos === "下轨下方" ? "text-green-500" :
   pos === "上方" || pos === "上轨上方" ? "text-red-500" : "text-muted-foreground";
@@ -585,11 +603,6 @@ function Collapsible({
 
 export function TechMonitor() {
   const [codeList, setCodeList] = useState<string[]>(loadCodes);
-  const codeListRef = useRef(codeList);
-  const [input, setInput] = useState("");
-  const [suggestions, setSuggestions] = useState<{ code: string; name: string }[]>([]);
-  const [activeSuggestion, setActiveSuggestion] = useState(-1);
-  const suggestRequest = useRef(0);
   const [data, setData] = useState<TechPayload | null>(null);
   const [lastUpdated, setLastUpdated] = useState("");
   const [err, setErr] = useState("");
@@ -600,8 +613,6 @@ export function TechMonitor() {
   const [alerts, setAlerts] = useState<TechAlert[]>([]);
   const [entryItems, setEntryItems] = useState<EntryAItem[]>([]);
   const [entryAsOf, setEntryAsOf] = useState("");
-  const [holdingCodes, setHoldingCodes] = useState<string[]>([]);
-  const [viewScope, setViewScope] = useState<"all" | "holding" | "watch">("all");
   const [signalScope, setSignalScope] = useState<"all" | "entry" | "sell" | "t0" | "alerts">("all");
   const codes = useMemo(() => codeList.join(","), [codeList]);
 
@@ -767,9 +778,6 @@ export function TechMonitor() {
 
   const filteredItems = useMemo(() => (data?.items || []).filter((it) => {
     if (!codeList.includes(it.code)) return false;
-    const holding = holdingCodes.includes(it.code);
-    if (viewScope === "holding" && !holding) return false;
-    if (viewScope === "watch" && holding) return false;
     const sellActive = Boolean(it.sell?.signals?.length || sellByCode.get(it.code)?.length);
     const entryActive = it.tjudge?.verdict === "可以买";
     const t0Active = Boolean(it.t0 && /正T|倒T|不做T/.test(it.t0.verdict));
@@ -778,103 +786,44 @@ export function TechMonitor() {
     if (signalScope === "t0") return t0Active;
     if (signalScope === "alerts") return entryActive || sellActive || t0Active;
     return true;
-  }), [codeList, data, holdingCodes, viewScope, signalScope, sellByCode]);
+  }), [codeList, data, signalScope, sellByCode]);
 
-  // 监控池以服务端为权威源（paper/tech_monitor_pool.json）：Python 告警进程读同一份，
-  // 避免「页面盯 A、后台盯 B」两套口径（天壕能源等池外个股曾被误报）。
-  const persist = (next: string[]) => {
-    const previous = codeListRef.current;
-    codeListRef.current = next;
-    setCodeList(next);
-    try { localStorage.setItem(CODES_STORAGE_KEY, JSON.stringify(next)); } catch { /* 忽略存储失败 */ }
-    api.tools.post<{ ok?: boolean; detail?: string; codes?: string[] }>("/tech-watch/pool", { codes: next })
-      .then((r) => {
-        if (r.ok !== true) throw new Error("detail" in r ? String(r.detail || "保存失败") : "保存失败");
-      })
-      .catch((error: unknown) => {
-        if (codeListRef.current.length === next.length && codeListRef.current.every((code, i) => code === next[i])) {
-          codeListRef.current = previous;
-          setCodeList(previous);
-          try { localStorage.setItem(CODES_STORAGE_KEY, JSON.stringify(previous)); } catch { /* 忽略存储失败 */ }
-        }
-        toast.error(`监控池保存失败：${error instanceof Error ? error.message : "请检查后端连接"}`);
+  // 监控池始终与自选股持仓股同步（服务端实时读 expectation_state.json）。
+  const syncPool = useCallback(async () => {
+    try {
+      const r = await api.tools.get<{ codes?: string[]; holdings?: string[] }>("/tech-watch/pool");
+      const norm = (Array.isArray(r.codes) ? r.codes : [])
+        .map((c) => normalizeCode(c))
+        .filter((c): c is string => !!c);
+      setCodeList((prev) => {
+        if (prev.length === norm.length && prev.every((c, i) => c === norm[i])) return prev;
+        try { localStorage.setItem(CODES_STORAGE_KEY, JSON.stringify(norm)); } catch { /* ignore */ }
+        return norm;
       });
-  };
-
-  // 首次挂载：从服务端拉权威池；服务端尚无池文件时用本地/默认池落盘一次
-  useEffect(() => {
-    let dead = false;
-    (async () => {
-      try {
-        const r = await api.tools.get<{ codes?: string[]; holdings?: string[]; source?: string }>("/tech-watch/pool");
-        if (dead) return;
-        const holdings = Array.isArray(r.holdings)
-          ? r.holdings.map(normalizeCode).filter((c): c is string => !!c)
-          : [];
-        setHoldingCodes(holdings);
-        const serverCodes = Array.isArray(r.codes) ? r.codes : [];
-        if (r.source === "file") {
-          // 服务端已有权威池 → 页面跟随服务端
-          const norm = serverCodes.map((c) => normalizeCode(c)).filter((c): c is string => !!c);
-          codeListRef.current = norm;
-          setCodeList(norm);
-          try { localStorage.setItem(CODES_STORAGE_KEY, JSON.stringify(norm)); } catch { /* ignore */ }
-        } else {
-          // 服务端无池文件（回退持仓表口径）→ 以当前页面池为准并落盘，建立唯一权威源
-          api.tools.post<{ codes?: string[] }>("/tech-watch/pool", { codes: codeList })
-            .catch(() => { /* ignore */ });
-        }
-      } catch { /* 接口不可用时沿用本地池 */ }
-    })();
-    return () => { dead = true; };
-    // 仅首次挂载执行一次
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    } catch { /* 接口不可用时沿用本地池 */ }
   }, []);
 
-  const addCodes = (rawCodes?: string[]) => {
-    // 传入已解析的代码（来自中文联想点选），否则从输入框解析
-    const parsed = rawCodes
-      ? rawCodes.map(normalizeCode).filter((c): c is string => !!c)
-      : input.split(/[,，\s]+/).map(normalizeCode).filter((c): c is string => !!c);
-    // 输入中文名直接回车：取联想结果首项
-    if (parsed.length === 0 && !rawCodes && suggestions.length > 0) {
-      parsed.push(suggestions[0].code);
-    }
-    if (parsed.length === 0) {
-      setErr("未识别到有效输入：可输入中文名称（下方联想点选）或 6 位数字代码，多个用逗号分隔");
-      return;
-    }
-    const next = [...new Set([...codeList, ...parsed])];
-    persist(next);
-    setInput("");
-    setSuggestions([]);
-    setActiveSuggestion(-1);
-    setErr("");
-  };
-  const removeCode = (code: string) => persist(codeList.filter((c) => c !== code));
-
-  // 输入中文/代码时联想股票（复用 expectations/search，命中 code 或 name）
-  const suggestTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onInputChange = (val: string) => {
-    setInput(val);
-    setActiveSuggestion(-1);
-    if (suggestTimer.current) clearTimeout(suggestTimer.current);
-    const q = val.trim();
-    const requestId = ++suggestRequest.current;
-    if (!q || /^[\d,，\s]+$/.test(q)) { setSuggestions([]); return; }  // 纯代码输入不联想
-    suggestTimer.current = setTimeout(async () => {
-      try {
-        const r = await api.tools.get<{ results: { code: string; name: string }[] }>(
-          `/expectations/search?q=${encodeURIComponent(q)}`,
-        );
-        if (requestId !== suggestRequest.current) return;
-        setSuggestions((r.results || []).map((s) => ({ code: normalizeCode(s.code) || s.code, name: s.name })));
-      } catch {
-        if (requestId === suggestRequest.current) setSuggestions([]);
-      }
-    }, 180);
-  };
-  useEffect(() => () => { if (suggestTimer.current) clearTimeout(suggestTimer.current); }, []);
+  useEffect(() => {
+    void syncPool();
+    const timer = setInterval(() => { void syncPool(); }, 15000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void syncPool();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "watchlist:changed") void syncPool();
+    };
+    window.addEventListener("watchlist:changed", syncPool);
+    window.addEventListener("focus", syncPool);
+    window.addEventListener("storage", onStorage);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("watchlist:changed", syncPool);
+      window.removeEventListener("focus", syncPool);
+      window.removeEventListener("storage", onStorage);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [syncPool]);
 
   const load = useCallback(async () => {
     if (!codes) {  // 列表为空：直接清空，不请求默认股票
@@ -1038,63 +987,7 @@ export function TechMonitor() {
             {lastUpdated && `上次成功刷新 ${lastUpdated} · ${live === false ? "非盘中已暂停自动刷新" : "15 秒自动刷新"}`}
           </span>
         </h1>
-        <div className="relative flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <input
-            value={input}
-            onChange={(e) => onInputChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown" && suggestions.length > 0) {
-                e.preventDefault();
-                setActiveSuggestion((i) => (i + 1) % suggestions.length);
-              } else if (e.key === "ArrowUp" && suggestions.length > 0) {
-                e.preventDefault();
-                setActiveSuggestion((i) => (i <= 0 ? suggestions.length - 1 : i - 1));
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                if (activeSuggestion >= 0 && suggestions[activeSuggestion]) {
-                  addCodes([suggestions[activeSuggestion].code]);
-                } else {
-                  addCodes();
-                }
-              } else if (e.key === "Escape") {
-                setSuggestions([]);
-                setActiveSuggestion(-1);
-              }
-            }}
-            placeholder="加股票：输入中文名或代码，可逗号批量"
-            aria-label="搜索并添加监控股票"
-            role="combobox"
-            aria-autocomplete="list"
-            aria-expanded={suggestions.length > 0}
-            aria-controls="tech-monitor-stock-suggestions"
-            aria-activedescendant={activeSuggestion >= 0 ? `tech-monitor-stock-option-${activeSuggestion}` : undefined}
-            className="w-full min-w-0 rounded-md border bg-transparent px-3 py-2 font-mono text-sm outline-none focus:ring-1 focus:ring-ring sm:w-64"
-          />
-          {suggestions.length > 0 && (
-            <div id="tech-monitor-stock-suggestions" role="listbox" className="absolute left-0 top-full z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-md border bg-background shadow-lg sm:w-72">
-              {suggestions.map((s, i) => (
-                <button
-                  key={s.code}
-                  id={`tech-monitor-stock-option-${i}`}
-                  role="option"
-                  aria-selected={i === activeSuggestion}
-                  onClick={() => addCodes([s.code])}
-                  className={cn("flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-accent", i === activeSuggestion && "bg-accent")}
-                >
-                  <span>{s.name}</span>
-                  <span className="font-mono text-muted-foreground">{s.code}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          <button
-            onClick={() => addCodes()}
-            aria-label="添加股票"
-            className="flex items-center gap-1 rounded-md border px-3 py-2 text-sm hover:bg-accent"
-          >
-            <Plus className="h-4 w-4" />
-            添加
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={load}
             aria-label="刷新指标"
@@ -1107,43 +1000,24 @@ export function TechMonitor() {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs text-muted-foreground">监控 {codeList.length} 只：</span>
+        <span className="text-xs text-muted-foreground">
+          自动同步自选股持仓股 {codeList.length} 只（在自选股页维护持仓）：
+        </span>
         {codeList.map((code) => {
           const name = data?.items?.find((it) => it.code === code)?.name;
           return (
-            <span key={code} className="flex items-center gap-1 rounded-full border bg-muted/40 py-0.5 pl-2.5 pr-1 text-xs">
+            <span key={code} className="flex items-center gap-1 rounded-full border bg-muted/40 px-2.5 py-0.5 text-xs">
               {name && <span className="text-foreground/90">{name}</span>}
               <span className="font-mono text-muted-foreground">{code}</span>
-              <button
-                onClick={() => removeCode(code)}
-                title={`移除 ${name || code}`}
-                aria-label={`移除 ${name || code}`}
-                className="rounded-full p-0.5 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-              >
-                <X className="h-3 w-3" />
-              </button>
             </span>
           );
         })}
         {codeList.length === 0 && (
-          <span className="text-xs text-muted-foreground">未添加股票，在上方输入中文名或代码后点「添加」</span>
+          <span className="text-xs text-muted-foreground">自选股暂无持仓股</span>
         )}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <label className="flex items-center gap-1 text-xs text-muted-foreground">
-          股票范围
-          <select
-            aria-label="股票范围"
-            value={viewScope}
-            onChange={(e) => setViewScope(e.target.value as typeof viewScope)}
-            className="rounded border bg-background px-2 py-1 text-foreground"
-          >
-            <option value="all">全部监控</option>
-            <option value="holding">仅持仓</option>
-            <option value="watch">非持仓自选</option>
-          </select>
-        </label>
         <label className="flex items-center gap-1 text-xs text-muted-foreground">
           信号类型
           <select
@@ -1450,14 +1324,9 @@ export function TechMonitor() {
                       <span title="分时K线已按当日截断，避免昨日尾盘混入">分时根数 <span className="text-foreground/80">{it.t0.intraday.bars}</span></span>
                     </div>
                     {it.t0.execution?.requires_sellable_inventory && (
-                      <div className={cn("mb-2 rounded border px-2 py-1.5 text-[11px] leading-snug",
-                        holdingCodes.includes(it.code)
-                          ? "border-amber-500/30 bg-amber-500/5 text-amber-700"
-                          : "border-red-500/30 bg-red-500/5 text-red-600")}>
+                      <div className="mb-2 rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1.5 text-[11px] leading-snug text-amber-700">
                         <strong>A股T+1可执行性：</strong>
-                        {holdingCodes.includes(it.code)
-                          ? "监控池标记为持仓，但未核验可卖股数或今日买入部分；请确认有昨日及以前买入的可卖底仓。"
-                          : "该股不在持仓列表中，当前做T形态不可直接执行；做T必须有可卖底仓。"}
+                        监控池标记为持仓，但未核验可卖股数或今日买入部分；请确认有昨日及以前买入的可卖底仓。
                         {" "}{it.t0.execution.note}
                       </div>
                     )}
@@ -1737,6 +1606,20 @@ export function TechMonitor() {
                     {it.VOL_RATIO != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">量比 {fmt(it.VOL_RATIO, 1)}</span>}
                     {it.VOL_RATIO_5D != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">5日量比 {fmt(it.VOL_RATIO_5D, 2)}</span>}
                     {it.TURNOVER != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">换手 {fmt(it.TURNOVER, 1)}%</span>}
+                    {it.FUND_FLOW?.main != null && (
+                      <span
+                        className={cn(
+                          "rounded border px-1.5 py-0.5 font-bold",
+                          it.FUND_FLOW.main > 0 ? "border-red-500/40 bg-red-500/10 text-red-500"
+                            : it.FUND_FLOW.main < 0 ? "border-green-500/40 bg-green-500/10 text-green-600"
+                            : "text-muted-foreground",
+                        )}
+                        title={`东财主力资金（大单+超大单按逐笔金额推断，非真实账户资金；截至 ${it.FUND_FLOW.time}）：超大单 ${fmtFlow(it.FUND_FLOW.super)} · 大单 ${fmtFlow(it.FUND_FLOW.large)} · 中单 ${fmtFlow(it.FUND_FLOW.mid)} · 小单 ${fmtFlow(it.FUND_FLOW.small)}`}
+                      >
+                        主力{it.FUND_FLOW.main > 0 ? "净流入" : it.FUND_FLOW.main < 0 ? "净流出" : "持平"} {fmtFlow(it.FUND_FLOW.main)}
+                        {it.FUND_FLOW.main_pct != null && ` (${it.FUND_FLOW.main_pct > 0 ? "+" : ""}${fmt(it.FUND_FLOW.main_pct, 1)}%)`}
+                      </span>
+                    )}
                     {it.HIGH52_POS != null && <span className="rounded border px-1.5 py-0.5 text-muted-foreground">52周位 {fmt(it.HIGH52_POS, 0)}%</span>}
                     {it.MARKET_REGIME === 1 && <span className="rounded border px-1.5 py-0.5 text-red-500">多头排列</span>}
                     {it.MARKET_REGIME === -1 && <span className="rounded border px-1.5 py-0.5 text-green-600">空头排列</span>}

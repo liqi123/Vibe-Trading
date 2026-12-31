@@ -1234,6 +1234,120 @@ const localToday = () => {
   return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
 };
 
+interface PulseSellSignal {
+  kind: "SELL" | "PRE_ALERT";
+  ts: string;
+  close: number;
+  peak_high: number;
+  drop_from_peak_pct: number;
+  break_reason?: string;
+}
+
+interface PulseSellItem {
+  code: string;
+  name?: string;
+  last_ts?: string | null;
+  last_close?: number | null;
+  bars?: number;
+  error?: string | null;
+  sells?: PulseSellSignal[];
+  pre_alerts?: PulseSellSignal[];
+}
+
+interface PulseSellResp {
+  ok: boolean;
+  detail?: string;
+  items?: PulseSellItem[];
+  updated?: string;
+}
+
+function PulseSellPanel() {
+  const [data, setData] = useState<PulseSellResp | null>(null);
+  const [loading, setLoading] = useState(false);
+  const loadingRef = useRef(false);
+
+  const load = useCallback(async () => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    setLoading(true);
+    try {
+      setData(await api.tools.get<PulseSellResp>("/market/pulse-sell"));
+    } catch (e) {
+      setData({ ok: false, detail: e instanceof Error ? e.message : "请求失败", items: [] });
+    } finally {
+      loadingRef.current = false;
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 10_000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const items = data?.items ?? [];
+  return (
+    <div className="rounded-md border p-3 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Activity className="h-4 w-4 text-rose-500" />
+          <span className="text-sm font-medium">脉冲确认卖监控（持仓1分钟）</span>
+          {data?.updated && <span className="text-xs text-muted-foreground">更新 {data.updated}</span>}
+        </div>
+        <button
+          onClick={() => void load()}
+          disabled={loading}
+          className="flex items-center gap-1.5 px-2.5 py-1 text-xs border rounded-md hover:bg-muted transition-colors disabled:opacity-50"
+        >
+          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+          刷新
+        </button>
+      </div>
+      {data && !data.ok && <p className="text-xs text-muted-foreground">{data.detail || "暂无信号数据"}</p>}
+      {items.length === 0 ? (
+        <p className="text-xs text-muted-foreground">暂无持仓信号（未找到持仓或接口降级）</p>
+      ) : (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {items.map((it) => {
+            const sig =
+              (it.sells?.length ? it.sells[it.sells.length - 1] : it.pre_alerts?.[it.pre_alerts.length - 1]) ?? null;
+            const isSell = sig?.kind === "SELL";
+            return (
+              <div key={it.code} className="rounded border p-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">{it.name ? `${it.name}(${it.code})` : it.code}</span>
+                  {sig ? (
+                    <span className={cn("font-semibold", isSell ? "text-rose-600" : "text-amber-600")}>
+                      {isSell ? "确认卖" : "预警"}
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground">无信号</span>
+                  )}
+                </div>
+                {it.error ? <p className="mt-1 text-muted-foreground">ERROR {it.error}</p> : null}
+                {sig ? (
+                  <p className="mt-1 text-muted-foreground">
+                    {sig.ts} @ {sig.close.toFixed(2)} · PH {sig.peak_high.toFixed(2)} · 回落{" "}
+                    <span className="text-green-600">{sig.drop_from_peak_pct.toFixed(2)}%</span>
+                    {sig.break_reason ? ` · ${sig.break_reason}` : ""}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-muted-foreground">
+                    {it.last_ts
+                      ? `${it.last_ts} 价=${it.last_close != null ? it.last_close.toFixed(2) : "--"}`
+                      : "无数据"}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ShortTermFlow() {
   const today = localToday();
   const [date, setDate] = useState(today);
@@ -1422,9 +1536,10 @@ export function ShortTermFlow() {
               }
             />
             <p className="text-xs text-muted-foreground">
-              竞价后四阶段（阶段1·09:25 竞价结束 / 阶段2·09:35 / 阶段3·09:45 / 阶段4·10:00）由规则引擎 + 项目自有 LLM（DeepSeek）判定资金态度与主线合力。数据冻结：竞价价由「采集竞价」在 09:30 前落库，盘中各时点由快照录制冻结。
+              竞价后四阶段（阶段1·09:25 竞价结束 / 阶段2·09:35 / 阶段3·09:45 / 阶段4·10:00）由规则引擎 + 项目自有 LLM（DeepSeek）判定资金态度与主线合力。数据冻结：竞价价由「采集竞价」在 09:30 前落库，盘中页面按时点（09:26/09:36/09:46/10:01）自动拉快照冻结（无需 Windows 计划任务）。
             </p>
             <AuctionSentiment date={date} />
+            <PulseSellPanel />
           </div>
 
           {/* 持仓监控 */}

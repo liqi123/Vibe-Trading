@@ -2416,61 +2416,6 @@ def _wb_alert_stats(alerts: list, positions: list) -> dict:
     }
 
 
-def _wb_sample_alerts_by_code(alerts: list, limit: int) -> list:
-    """按个股均匀采样告警，避免同一票同一时刻的告警把配额占满。
-
-    告警按 ts 倒序后直接截断，会出现"只有 1 只票有告警、其余票看不到"的情况
-    （同一轮扫描会同时产出几十条同一只票的信号）。这里改成先按 code 分组，
-    每组按时间倒序取若干条，再按组交错合并，保证每只票都露脸。
-
-    组内排序额外做一层"实质信号优先"：带完整推理链的卖出/止损/技术翻偏类告警
-    排在前面，单纯的价格关键位提醒靠后 —— 否则一只票的十几条"下破关键位"会
-    把真正该看的结论淹掉。
-    """
-    if limit <= 0 or not alerts:
-        return []
-    groups: dict = {}
-    for a in alerts:
-        if not isinstance(a, dict):
-            continue
-        code = str(_alert_code(a) or "")
-        groups.setdefault(code, []).append(a)
-
-    def _rank(a: dict) -> tuple:
-        """组内排序键：实质信号 > 高危 > 时间倒序。"""
-        key = str(a.get("key") or "").upper()
-        msg = str(a.get("msg") or a.get("detail") or "")
-        substantive = 1 if ("SELL" in key or "【" in msg) else 0
-        high = 1 if str(a.get("level") or "") == "high" else 0
-        return (-substantive, -high)
-
-    for code, rows in groups.items():
-        # 稳定排序：先按实质程度，再按原序（已是 ts 倒序）
-        rows.sort(key=_rank)
-
-    per_group = max(2, limit // max(1, len(groups)))
-    picked: list = []
-    depth = 0
-    while len(picked) < limit:
-        added = False
-        for code in groups:
-            rows = groups[code]
-            if depth < len(rows):
-                picked.append(rows[depth])
-                added = True
-                if len(picked) >= limit:
-                    break
-        if not added:
-            break
-        depth += 1
-        if depth >= per_group:
-            # 已达到每组配额上限，剩余名额让给还有余量的组
-            groups = {c: r for c, r in groups.items() if depth < len(r)}
-            if not groups:
-                break
-    return picked
-
-
 def _wb_alert_freshness(latest_ts: str | None) -> dict:
     """告警流新鲜度：最新一条信号距今多久（盘中是否还在持续产出）。"""
     if not latest_ts:
@@ -3117,6 +3062,31 @@ def get_market_pulse() -> dict:
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
     return _review_cached("pulse", build, valid=lambda v: bool(v.get("sentiment") or v.get("sectors")))
+
+
+@router.get("/market/pulse-sell")
+def get_market_pulse_sell() -> dict:
+    """持仓1分钟脉冲确认卖信号（v2）：按需执行根项目 analysis.pulse_sell --json，45秒限频缓存。"""
+    def build():
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "analysis.pulse_sell", "--json"],
+                cwd=str(_PROJECT_ROOT), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=120,
+            )
+        except Exception as exc:  # noqa: BLE001  执行失败返回降级结构，不打断前端轮询
+            return _err(f"执行脉冲确认卖失败: {exc}", items=[])
+        stdout = (proc.stdout or "").strip()
+        if not stdout:
+            return _err(f"脉冲确认卖无输出: {(proc.stderr or '')[-300:]}", items=[])
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            return _err(f"脉冲确认卖输出解析失败: {exc}", items=[])
+        if isinstance(payload, dict) and payload.get("error"):
+            return _err(payload["error"], items=[])
+        return _ok(items=payload, updated=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    return _review_cached("pulse_sell", build, valid=lambda v: bool(v.get("ok")), ttl=5.0)
 
 
 def _em_turnover_top(n: int = 20) -> list[dict]:
@@ -7124,12 +7094,13 @@ def _iwencai_first_match(row: dict, *names):
 def _ladder_query(d_compact: str) -> str:
     """连板梯队问财查询词（d_compact 'YYYYMMDD'）。
 
-    注意：问财 query2data 对「首次封板时间/封单额」与「成交额」同查询会返回空，
-    故主查询只取涨停原因/封板时间等，成交额/封单额由东财涨停池按代码合并补齐。
+    注意：问财 query2data 对「首次封板时间/封单额」与「成交额」同查询会返回空；
+    且带「收盘价」时问财会丢弃「涨停原因」列。故主查询不含收盘价与成交额，
+    收盘价/成交额/封单额由东财涨停池按代码合并补齐。
     """
     yy, mm, dd = d_compact[:4], d_compact[4:6], d_compact[6:8]
     return (
-        f"{yy}年{mm}月{dd}日 涨停的股票 剔除ST 剔除退市 股票代码 股票简称 收盘价 最新涨跌幅 连续涨停天数 "
+        f"{yy}年{mm}月{dd}日 涨停的股票 剔除ST 剔除退市 股票代码 股票简称 最新涨跌幅 连续涨停天数 "
         "首次封板时间 炸板次数 涨停原因"
     )
 
@@ -7218,6 +7189,8 @@ def get_market_ladder(refetch: bool = False):
                                 row["封单额"] = em.get("封单额")
                             if _iwencai_first_match(row, "成交额") in (None, ""):
                                 row["成交额"] = em.get("成交额")
+                            if _iwencai_first_match(row, "收盘价") in (None, ""):
+                                row["收盘价"] = em.get("收盘价")
                     except Exception:  # noqa: BLE001
                         pass
                     return r, "iwencai", note
@@ -8586,16 +8559,11 @@ def get_tick_judge_llm(date: str = "") -> dict:
 
 @router.get("/tech-watch/pool")
 def get_tech_watch_pool() -> dict:
-    """读取技术指标监控池（服务端权威源）。
-
-    来源 file = paper/tech_monitor_pool.json（页面加/删股票写入）；
-    来源 holdings = 该文件不存在，回退前端持仓表 category=holding。
-    """
+    """读取技术指标监控池：始终与自选股持仓股保持一致。"""
     try:
-        from analysis.tech_pool import holding_codes, load_pool, resolve_pool
+        from analysis.tech_pool import holding_codes, resolve_pool
         codes, source = resolve_pool()
-        return _ok(codes=codes, source=source, holdings=holding_codes(),
-                   file_exists=(_PAPER_DIR / "tech_monitor_pool.json").exists())
+        return _ok(codes=codes, source=source, holdings=holding_codes())
     except Exception as exc:
         _log.error("tech-watch pool read failed: %s", exc, exc_info=True)
         return _err(str(exc), codes=[])
@@ -8603,14 +8571,11 @@ def get_tech_watch_pool() -> dict:
 
 @router.post("/tech-watch/pool")
 def set_tech_watch_pool(data: dict) -> dict:
-    """写入技术指标监控池（页面加/删股票时调用），写后即成为权威源。"""
+    """监控池已改为自动同步自选股持仓，不再接受单独写入。"""
     try:
-        from analysis.tech_pool import save_pool
-        raw = data.get("codes")
-        if not isinstance(raw, list):
-            return _err("codes 必须是数组", codes=[])
-        codes = save_pool(raw)
-        return _ok(codes=codes, source="file")
+        from analysis.tech_pool import holding_codes, save_pool
+        codes = save_pool(holding_codes())
+        return _err("监控池已自动同步自选股持仓，请在自选股页维护持仓", codes=codes, source="holdings")
     except Exception as exc:
         _log.error("tech-watch pool write failed: %s", exc, exc_info=True)
         return _err(str(exc), codes=[])
@@ -8658,7 +8623,7 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
     """
     try:
         from analysis.tech_pool import resolve_pool
-        pool, src = resolve_pool()
+        pool, _src = resolve_pool()
         allowed = set(pool)
         p = _PAPER_DIR / "tech_watch_alerts.json"
         data = _read_json(p)
@@ -8672,8 +8637,7 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
         if isinstance(t_alerts, list):
             alerts = sorted(alerts + t_alerts, key=lambda a: str(a.get("ts", "")))
         # 池非�?-> 只留池内；池文件存在但被清空(source=file) -> 一条都不下�?
-        if allowed or src == "file":
-            alerts = [a for a in alerts if _alert_code(a) in allowed]
+        alerts = [a for a in alerts if _alert_code(a) in allowed]
         # 盘中止盈止损信号（intraday_watch.py）合并进告警流，保证前端可见
         iw_p = _PAPER_DIR / "intraday_watch_alerts.json"
         iw = _read_json(iw_p)
@@ -8704,8 +8668,7 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
                     "grade": a.get("grade"),
                     "tier": a.get("tier"),
                 })
-            if allowed or src == "file":
-                norm_iw = [a for a in norm_iw if _alert_code(a) in allowed]
+            norm_iw = [a for a in norm_iw if _alert_code(a) in allowed]
             alerts = sorted(alerts + norm_iw, key=lambda x: str(x.get("ts", "")))
         # 分时卖点告警（analysis/sell_watch.py）独立文件，合并进告警流供前端统一消费
         sw_p = _PAPER_DIR / "sell_watch_alerts.json"
@@ -8727,7 +8690,7 @@ def get_tech_watch_alerts(since_id: str = "", limit: int = 50) -> dict:
                 action = str(a.get("action", ""))
                 msg = f"{name}({code}) 【卖出·{label}】{action}：{detail}"
                 # 与技术告警同口径：池外个股不下发（sell_watch 本身以池为源，这里做兜底）
-                if allowed and code not in allowed:
+                if code not in allowed:
                     continue
                 norm_sw.append({
                     "id": str(a.get("id") or f"sw|{code}|{signal}|{ts}"),
@@ -9394,7 +9357,7 @@ def _wb_sync_pool_live() -> None:
         _log.warning("workbench pool sync failed: %s", exc)
 
 
-def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> dict:
+def _build_workbench_payload(limit_alerts: int = 0, limit_stocks: int = 12) -> dict:
     """组装工作台 payload（真正干活的函数，由后台刷新线程调用）。"""
     global _workbench_cache, _workbench_cache_time
     session = _wb_session()
@@ -9511,15 +9474,25 @@ def _build_workbench_payload(limit_alerts: int = 40, limit_stocks: int = 12) -> 
         s_raw = sd.get("alerts", []) if isinstance(sd, dict) else []
         if not isinstance(s_raw, list):
             s_raw = []
-        merged = list(raw) + list(t_raw) + list(s_raw)
-        if allowed:
-            merged = [a for a in merged if _alert_code(a) in allowed]
+        norm_s = []
+        for a in s_raw:
+            if not isinstance(a, dict):
+                continue
+            b = dict(a)
+            if not b.get("msg"):
+                label = str(b.get("label") or b.get("signal") or "")
+                b["msg"] = f"{b.get('name', '')}({b.get('code', '')}) 【卖出·{label}】{b.get('action', '')}：{b.get('detail', '')}"
+                b["side"] = -1
+                b["key"] = b.get("key") or f"{b.get('code', '')}|sell|{b.get('signal', '')}|{str(b.get('ts', ''))[:10]}"
+            norm_s.append(b)
+        merged = [a for a in list(raw) + list(t_raw) + norm_s if isinstance(a, dict)]
+        merged = [a for a in merged if _alert_code(a) in allowed]
         merged.sort(key=lambda a: str(a.get("ts") or ""), reverse=True)
         # 统计用全量（不截断），返回给前端的按个股均匀采样
         stats = _wb_alert_stats(merged, positions)
         latest_ts = merged[0].get("ts") if merged else None
         return {
-            "alerts": _wb_sample_alerts_by_code(merged, limit_alerts),
+            "alerts": merged if limit_alerts <= 0 else merged[:limit_alerts],
             "stats": stats,
             "latest_ts": latest_ts,
             "fresh": _wb_alert_freshness(latest_ts),
@@ -9679,7 +9652,7 @@ def _ensure_workbench_refresher() -> None:
 
 
 @router.get("/workbench")
-def get_workbench(limit_alerts: int = 40, limit_stocks: int = 12, refresh: bool = False) -> dict:
+def get_workbench(limit_alerts: int = 0, limit_stocks: int = 12, refresh: bool = False) -> dict:
     """盯盘+决策一体工作台：一次返回所有面板数据（盘中实时口径）。
 
     面板：

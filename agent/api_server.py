@@ -278,6 +278,10 @@ register_auction_sentiment_routes(app)
 from src.api.flow_routes import register_flow_routes  # noqa: E402
 register_flow_routes(app)
 
+# --- 每日交易看板（四阶段分页，复用根项目 analysis/daily_board.py） ---
+from src.api.board_routes import register_board_routes  # noqa: E402
+register_board_routes(app)
+
 # --- 交易计划（txt 导入 + 竞价数据 LLM 逐条核对） ---
 from src.api.trade_plan_routes import register_trade_plan_routes  # noqa: E402
 register_trade_plan_routes(app)

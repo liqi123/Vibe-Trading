@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Loader2, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -290,14 +290,18 @@ export function AuctionSentiment({ date: propDate }: { date?: string } = {}) {
   const [payload, setPayload] = useState<CheckPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadingRef = useRef(false);
+  const firedRef = useRef<string>("");
 
   useEffect(() => {
     if (propDate && propDate !== date) setDate(propDate);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [propDate]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const res = await api.tools.get<CheckPayload>(`/auction-sentiment/check?date=${date}`);
@@ -306,13 +310,31 @@ export function AuctionSentiment({ date: propDate }: { date?: string } = {}) {
     } catch (e: any) {
       setError(e?.message ?? String(e));
     } finally {
+      loadingRef.current = false;
       setLoading(false);
     }
   }, [date]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    void load();
+    // 盘中按 09:26 / 09:36 / 09:46 / 10:01 各触发一次 /check（单次较重，不按 60s 反复拉），
+    // 后端按当前时点计算并把该阶段快照冻结；每个时点当天只触发一次，loadingRef 防重叠。
+    const CHECK_MINUTES = [9 * 60 + 26, 9 * 60 + 36, 9 * 60 + 46, 10 * 60 + 1];
+    const timer = window.setInterval(() => {
+      const now = new Date();
+      const dow = now.getDay();
+      const mins = now.getHours() * 60 + now.getMinutes();
+      if (dow < 1 || dow > 5 || date !== today) return;
+      for (const m of CHECK_MINUTES) {
+        if (mins < m || mins > m + 4) continue;
+        const key = `${date}-${m}`;
+        if (firedRef.current === key) continue;
+        firedRef.current = key;
+        void load(true);
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [load, date, today]);
 
   // AI 分析落盘某张卡片后，即时合并到对应卡片显示（避免重拉全市场行情）
   const applyAiReport = useCallback((card: number, report: string, source = "project-llm") => {

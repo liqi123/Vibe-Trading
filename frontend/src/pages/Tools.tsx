@@ -1,7 +1,14 @@
 import { Link } from "react-router-dom";
-import { Wallet, Search, Star, Calculator, BookOpen, Brain, TrendingUp, Newspaper, BarChart3, LineChart, Layers, DollarSign, Gauge, Network, Crosshair, Eye, Flame, Activity, Filter, LayoutDashboard } from "lucide-react";
+import { Wallet, Search, Star, Calculator, BookOpen, Brain, TrendingUp, Newspaper, BarChart3, LineChart, Layers, DollarSign, Gauge, Network, Crosshair, Eye, Flame, Activity, Filter, LayoutDashboard, ClipboardList } from "lucide-react";
 
 const TOOLS = [
+  {
+    to: "/trade-board/premarket",
+    icon: ClipboardList,
+    title: "每日交易看板",
+    desc: "四阶段分页（盘前/竞价/盘中/盘后）：分档表三价、竞价擒龙前二、实时状态对照、执行记录，可编辑保存",
+    color: "text-primary",
+  },
   {
     to: "/workbench",
     icon: LayoutDashboard,

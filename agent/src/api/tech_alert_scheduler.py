@@ -10,7 +10,7 @@ Design constraints (why this lives in the backend, not the browser):
   side flips); browser memory cannot survive reloads or tab closes.
 - A single backend thread avoids N browsers hammering Tencent quotes.
 - The frontend's visibilitychange throttles to 20s and stops when the tab closes;
-  a server-side loop covers the full 9:15-15:05 session.
+  a server-side loop covers the full trading session and stops after close.
 
 Enabled by default on backend startup; disable with
 ``VIBE_TECH_ALERT_AUTOSTART=0``. Interval via ``VIBE_TECH_ALERT_INTERVAL``

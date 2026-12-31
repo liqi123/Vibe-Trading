@@ -665,14 +665,14 @@ function Panel({
   bodyClass?: string;
 }) {
   return (
-    <section className={cn("rounded-lg border bg-card flex flex-col min-h-0 overflow-hidden", className)}>
-      <header className="flex items-center gap-2 px-3.5 py-2 border-b bg-muted/40 shrink-0">
-        <Icon className="h-4 w-4 text-primary shrink-0" aria-hidden="true" />
-        <h2 className="text-[13px] font-semibold whitespace-nowrap">{title}</h2>
-        {hint && <span className="text-[10.5px] text-muted-foreground truncate max-w-[8rem]" title={hint}>{hint}</span>}
+    <section className={cn("rounded-lg border bg-card flex flex-col min-h-0 overflow-hidden h-full", className)}>
+      <header className="flex items-center gap-2 px-3 py-1.5 border-b bg-muted/40 shrink-0">
+        <Icon className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
+        <h2 className="text-[12.5px] font-semibold whitespace-nowrap">{title}</h2>
+        {hint && <span className="text-[10px] text-muted-foreground truncate max-w-[10rem]" title={hint}>{hint}</span>}
         {action && <div className="ml-auto shrink-0 flex items-center gap-1.5">{action}</div>}
       </header>
-      <div className={cn("flex-1 min-h-0", bodyClass)}>{children}</div>
+      <div className={cn("flex flex-1 min-h-0 flex-col", bodyClass)}>{children}</div>
     </section>
   );
 }
@@ -761,10 +761,10 @@ function ChangesPanel({
           </div>
         </div>
       ) : (
-        <div>
+        <div className="flex h-full min-h-0 flex-col">
           {/* 盘口异常分类统计（一行排开，装不下换行） */}
           {groupCounts.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-1 border-b bg-muted/5">
+            <div className="flex flex-wrap items-center gap-1.5 px-3 py-1 border-b bg-muted/5 shrink-0">
               <span className="text-[10px] font-semibold shrink-0">盘口异常</span>
               {groupCounts.map((g) => (
                 <span
@@ -778,7 +778,7 @@ function ChangesPanel({
             </div>
           )}
           {/* 事件流 */}
-          <div className="flex items-center gap-2 px-3.5 py-1.5 border-b bg-muted/10">
+          <div className="flex items-center gap-2 px-3 py-1 border-b bg-muted/10 shrink-0">
             <span className="text-[10.5px] font-semibold">全部异动</span>
             <span className="text-[10px] text-muted-foreground tabular-nums">
               显示 {Math.min(shown.length, 120)} / 已加载 {shown.length}
@@ -787,7 +787,7 @@ function ChangesPanel({
               {data?.date} · {data?.is_today ? "当日盘中" : "收盘定稿"}
             </span>
           </div>
-          <div className="max-h-[320px] overflow-y-auto overflow-x-auto">
+          <div className="wb-scroll">
             <table className="text-[12px]">
               <tbody>
                 {shown.map((e, i) => {
@@ -912,9 +912,9 @@ function GainersPanel({
           </div>
         </div>
       ) : (
-        <div>
+        <div className="flex h-full min-h-0 flex-col">
           {/* 筛选条 */}
-          <div className="flex flex-wrap items-center gap-1.5 px-3.5 py-2 border-b bg-muted/20">
+          <div className="flex flex-wrap items-center gap-1.5 px-3 py-1 border-b bg-muted/20 shrink-0">
             <span className="text-[10px] text-muted-foreground mr-0.5">涨幅≥</span>
             {GAINER_PCT_STEPS.map((p) => (
               <button
@@ -958,7 +958,7 @@ function GainersPanel({
               → 两组各占一排（两排），排内标签横向流动、装不下就换行，
                 既不竖着堆，也不在一条里硬挤 + 横向滚动。 */}
           {(tagStats.length > 0 || hotConcepts.length > 0) && (
-            <div className="flex flex-col gap-1 px-3.5 py-1.5 border-b bg-muted/10">
+            <div className="flex flex-col gap-0.5 px-3 py-1 border-b bg-muted/10 shrink-0">
               {tagStats.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1 min-w-0">
                   <span className="text-[9.5px] text-muted-foreground shrink-0">领涨行业</span>
@@ -994,7 +994,7 @@ function GainersPanel({
           )}
 
           {/* 个股表 */}
-          <div className="max-h-[420px] overflow-y-auto overflow-x-auto">
+          <div className="wb-scroll">
             <table className="text-[11.5px]">
               <thead className="sticky top-0 bg-card z-10">
                 <tr className="border-b border-border">
@@ -1122,7 +1122,7 @@ function MaCells({
         return (
           <div
             key={key}
-            className="w-[50px] rounded border border-border bg-muted/30 px-1 py-[3px] text-center"
+            className="w-[44px] rounded border border-border bg-muted/30 px-1 py-[3px] text-center"
             title={`${label} ${fmtNum(v, 3)} · ${above === null ? "—" : above ? "现价站上" : "现价跌破"}`}
           >
             <div className="text-[8.5px] leading-tight text-muted-foreground">{label}</div>
@@ -1372,6 +1372,19 @@ export function Workbench() {
       .map((a) => ({ ...a, stockName: nameOf(a.code) }))
       .sort((x, y) => String(y.ts ?? "").localeCompare(String(x.ts ?? "")));
   }, [alerts, holdings, observations]);
+
+  /** 信号方向计数：让面板一眼看出买入/卖出/做T/其他各有多少条。 */
+  const signalKinds = useMemo(() => {
+    const counts = { buy: 0, sell: 0, t0: 0, other: 0 };
+    for (const a of alerts) {
+      const text = [a.msg, a.label, a.signal, a.action, a.detail].filter(Boolean).join(" ");
+      if (/做T|正T|倒T/.test(text)) counts.t0 += 1;
+      else if (a.side === 1) counts.buy += 1;
+      else if (a.side === -1) counts.sell += 1;
+      else counts.other += 1;
+    }
+    return counts;
+  }, [alerts]);
 
   /** 信号流全量展示，由滚动条查看历史信号（不再自动轮动）。 */
 
@@ -1659,17 +1672,17 @@ export function Workbench() {
             <Degraded error="暂无持仓" />
           </div>
         ) : (
-          <div className="flex flex-col divide-y h-full overflow-y-auto">
+          <div className="flex flex-col divide-y wb-scroll">
             {/* 列标签（与每张卡的折叠头一一对应） */}
-            <div className="sticky top-0 z-10 flex items-center gap-2 px-3 py-1 bg-muted/80 border-b text-[9.5px] font-semibold text-muted-foreground">
+            <div className="sticky top-0 z-10 flex items-center gap-1.5 px-2 py-1 bg-muted/80 border-b text-[9.5px] font-semibold text-muted-foreground">
               <span className="w-[3px] shrink-0" />
-              <span className="w-[72px] shrink-0">名称 / 代码</span>
-              <span className="text-left w-[62px] shrink-0">现价 / 当日</span>
+              <span className="w-[64px] shrink-0">名称 / 代码</span>
+              <span className="text-left w-[56px] shrink-0">现价 / 当日</span>
               <span className="text-right w-[54px] shrink-0">盈亏 / 成本</span>
-              <span className="w-[74px] shrink-0">均线状态</span>
-              <span className="hold-col-ma w-[156px] shrink-0">MA5 / 10 / 20</span>
-              <span className="text-right w-[44px] shrink-0">量比</span>
-              <span className="hold-col-vwap text-right w-[58px] shrink-0">均价偏离</span>
+              <span className="w-[68px] shrink-0">均线状态</span>
+              <span className="hold-col-ma w-[138px] shrink-0">MA5 / 10 / 20</span>
+              <span className="text-right w-[38px] shrink-0">量比</span>
+              <span className="hold-col-vwap text-right w-[52px] shrink-0">均价偏离</span>
               <span className="ml-auto shrink-0 pr-5">信号</span>            </div>
             {holdings.map((h) => {
               const ind = indicators[h.code];
@@ -1695,10 +1708,10 @@ export function Workbench() {
                         return next;
                       })
                     }
-                    className="w-full flex items-center gap-2 px-3 py-1 hover:bg-muted/40 transition-colors text-left"
+                    className="w-full flex items-center gap-1.5 px-2 py-1 hover:bg-muted/40 transition-colors text-left"
                   >
                     <span className={cn("w-[3px] h-[22px] rounded-full shrink-0", rail)} />
-                    <span className="min-w-0 w-[72px] shrink-0">
+                    <span className="min-w-0 w-[64px] shrink-0">
                       <span className="block text-[12.5px] font-semibold truncate leading-tight">
                         {h.name}
                       </span>
@@ -1707,7 +1720,7 @@ export function Workbench() {
                       </span>
                     </span>
 
-                    <span className="text-left shrink-0 w-[62px]">
+                    <span className="text-left shrink-0 w-[56px]">
                       <span className="block font-mono text-[13.5px] font-bold tabular-nums leading-tight">
                         {fmtNum(h.price)}
                       </span>
@@ -1725,7 +1738,7 @@ export function Workbench() {
                       </span>
                     </span>
 
-                    <span className="shrink-0 w-[74px]">
+                    <span className="shrink-0 w-[68px]">
                       <span className={cn("block text-[11.5px] font-semibold leading-tight", toneText(ma.tone))}>
                         {ma.text}
                       </span>
@@ -1737,7 +1750,7 @@ export function Workbench() {
 
                     <span
                       className={cn(
-                        "text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[44px]",
+                        "text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[38px]",
                         (ind?.volume_ratio ?? 0) >= 1.2
                           ? "text-red-600"
                           : (ind?.volume_ratio ?? 0) < 0.8
@@ -1748,7 +1761,7 @@ export function Workbench() {
                       {fmtNum(ind?.volume_ratio)}
                     </span>
 
-                    <span className={cn("hold-col-vwap text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[58px]", pctCls(ind?.price_vs_vwap))}>
+                    <span className={cn("hold-col-vwap text-right font-mono text-[11.5px] font-semibold tabular-nums leading-tight shrink-0 w-[52px]", pctCls(ind?.price_vs_vwap))}>
                       {fmtPct(ind?.price_vs_vwap)}
                     </span>
 
@@ -1856,7 +1869,9 @@ export function Workbench() {
           hint="买入 / 卖出 / 做T 信号 · 滚动查看全部 · 点条展开推理链"
           action={
             <>
-              <Badge>买入 + 卖出 + 做T</Badge>
+              <Badge>
+                买入 {signalKinds.buy} · 卖出 {signalKinds.sell} · 做T {signalKinds.t0} · 其他 {signalKinds.other}
+              </Badge>
               {alertFresh?.latest_ts && (
                 <Badge tone={alertFresh.level === "live" ? "accent" : "muted"}>
                   最新 {String(alertFresh.latest_ts).slice(11, 16)}
@@ -1874,7 +1889,7 @@ export function Workbench() {
             <div className="p-6 text-center text-[12px] text-muted-foreground">暂无技术信号</div>
           ) : (
             <>
-              <div className="px-3.5 py-1.5 bg-muted/30 border-b flex items-center gap-2 text-[10px] text-muted-foreground">
+              <div className="px-3 py-1 bg-muted/30 border-b flex items-center gap-2 text-[10px] text-muted-foreground shrink-0">
                 <span className="inline-flex items-center gap-1">
                   <span className="h-1.5 w-1.5 rounded-full bg-green-500 animate-pulse" />
                   实时信号流
@@ -1883,7 +1898,7 @@ export function Workbench() {
                   共 {signalFeed.length} 条 · 滚动查看历史
                 </span>
               </div>
-              <div className="min-h-[300px] max-h-[360px] overflow-y-auto">
+              <div className="wb-scroll">
                 {signalFeed.map((a, i) => {
                   const high = a.level === "high";
                   const key = a.id ?? `${a.code}-${a.ts}-${i}`;
@@ -1895,7 +1910,7 @@ export function Workbench() {
                       <button
                         type="button"
                         onClick={() => setOpenAlert(expanded ? null : key)}
-                        className="w-full flex items-start gap-2.5 px-3.5 py-2 text-left"
+                        className="w-full flex items-start gap-2.5 px-3 py-1.5 text-left"
                       >
                         <span
                           className={cn(
@@ -1985,7 +2000,7 @@ export function Workbench() {
           ) : !(attack?.sectors ?? []).length ? (
             <div className="p-6 text-center text-[12px] text-muted-foreground">暂无板块数据</div>
           ) : (
-            <div className="max-h-[430px] overflow-y-auto overflow-x-auto">
+            <div className="wb-scroll">
               <table className="text-[12px]">
                 <tbody>
                   {(attack?.sectors ?? []).map((s, i) => {
@@ -2162,7 +2177,7 @@ export function Workbench() {
               </div>
             </div>
           ) : (
-            <div className="max-h-[280px] overflow-y-auto overflow-x-auto">
+            <div className="wb-scroll">
               <table className="text-[12px]">
                 <tbody>
                   {(movers?.movers ?? []).map((m, i) => (
@@ -2213,7 +2228,7 @@ export function Workbench() {
               <div className="mt-1 text-[10.5px] text-muted-foreground/70">实时行情源未返回数据，稍后自动重试</div>
             </div>
           ) : (
-            <div className="max-h-[280px] overflow-y-auto overflow-x-auto">
+            <div className="wb-scroll">
               <table className="text-[12px]">
                 <tbody>
                   {volume!.stocks.slice(0, 14).map((s, i) => {

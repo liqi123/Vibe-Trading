@@ -109,7 +109,7 @@
      · 排内剩余宽度全给接收卡（第二排=盘中异动、第一排=我的持仓），
        接收卡多出来的宽度灌进它的「名称列」，其余列不动 → 列与列之间没有空气
    窄卡片装不下全部列时，由 data-hide 逐档隐藏次要列（见下），绝不裁切内容。 */
-.wb-modules { display: flex; flex-wrap: wrap; align-items: flex-start; }
+.wb-modules { display: flex; flex-wrap: wrap; align-items: stretch; }
 .wb-modules > [data-module] {
   flex: 0 0 auto;
   width: var(--wb-w, auto);
@@ -122,13 +122,21 @@
    （用户截图箭头指的「通信设备」和「164.7亿」之间那段）。
    max-content = 每列取该列最长文字的宽度，既不摊开也不压缩。 */
 .wb-modules table { width: max-content; }
+/* 统一紧凑表格行距 / 单元格上下留白：各模块不再各写 py-2 / py-[7px]。
+   只覆盖上下（左右仍按各列自己的 px-*），避免改变自动排版的列宽测量。 */
+.wb-modules table th { padding-top: 4px; padding-bottom: 4px; }
+.wb-modules table tbody td { padding-top: 3px; padding-bottom: 3px; }
+/* 统一滚动区：自由布局下整排等高（align-items: stretch），各卡内容区 flex 填充；
+   滚动区共享同一个最大高度，避免各模块写死 280/320/360/420/430 导致参差。 */
+.wb-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.wb-modules:not(.wb-grid) .wb-scroll { max-height: clamp(280px, 50vh, 600px); }
 /* 模块右上角的操作把手（拖动/缩放）浮在卡片上，给 Panel 标题栏右侧留出空间，
    否则标题/hint/action 会被把手压住。
-   窄卡片（1/6 宽 ≈240px）标题+badge 放不下 → 允许换行，避免 action 被裁掉。 */
+   把手宽 44px（原 56px），省出的宽度留给标题/hint；窄卡片仍允许换行。 */
 .wb-modules > [data-module] > section > header {
-  padding-right: 3.5rem;
+  padding-right: 2.75rem;
   flex-wrap: wrap;
-  row-gap: 0.25rem;
+  row-gap: 0.125rem;
 }
 /* 列显隐：由自动排版引擎按「卡片实际可用宽度」实测决定（data-hide="wide mid"）。
    弃用固定 px 容器查询 —— 阈值是全局的，而各卡列宽差异极大（涨幅猎手「竞价」列
@@ -204,10 +212,10 @@ body:has(.wb-onescreen) main { overflow: hidden; }
 .hold-col-ma,
 .hold-col-vwap { display: none; }
 /* 中等卡片：放开 MA5/10/20 组 */
-@container (min-width: 620px) {
+@container (min-width: 700px) {
   .hold-col-ma { display: flex; }
 }
 /* 宽卡片：再放开均价偏离 */
-@container (min-width: 700px) {
+@container (min-width: 740px) {
   .hold-col-vwap { display: block; }
 }

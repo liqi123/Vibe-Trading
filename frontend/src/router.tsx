@@ -121,6 +121,9 @@ const AttackDirection = lazy(() =>
 const VolumeRank = lazy(() =>
   import("@/pages/VolumeRank").then((m) => ({ default: m.VolumeRank })),
 );
+const TradeBoard = lazy(() =>
+  import("@/pages/tools/TradeBoard").then((m) => ({ default: m.TradeBoard })),
+);
 function PageLoader() {
   return (
     <div className="flex h-[60vh] items-center justify-center text-muted-foreground">
@@ -185,6 +188,7 @@ export const router = createBrowserRouter([
       { path: "/volume-rank", element: wrap(VolumeRank) },
       { path: "/gainers", element: wrap(Gainers) },
       { path: "/intraday-analysis", element: wrap(IntradayAnalysis) },
+      { path: "/trade-board/:stage", element: wrap(TradeBoard) },
     ],
   },
 ]);

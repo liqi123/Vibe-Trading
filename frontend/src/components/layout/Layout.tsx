@@ -111,7 +111,7 @@ export function Layout() {
     <div className="flex h-screen bg-background rtl:flex-row-reverse">
       {/* Sidebar */}
       <aside className={cn(
-        "border-e bg-card flex flex-col shrink-0 transition-all duration-200 overflow-visible",
+        "relative z-50 border-e bg-card flex flex-col shrink-0 transition-all duration-200 overflow-visible",
         collapsed ? "w-12" : "w-64"
       )}>
         {/* Brand */}

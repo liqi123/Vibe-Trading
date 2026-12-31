@@ -32,8 +32,8 @@ type Tier = (typeof TIER_DROP)[number];
 
 const TIERS: Tier[] = [...TIER_DROP];
 
-/** 每排的「剩余宽度接收卡」：优先盘中异动，其次我的持仓。 */
-const RECEIVERS = ["movers", "holdings"];
+/** 每排的「剩余宽度接收卡」：优先我的持仓，其次盘中异动；第二排固定技术指标监控。 */
+const RECEIVERS = ["holdings", "movers", "tech"];
 
 /** 小额溢出（≤40px）由接收卡的保底宽度自己吸收，不值得为它藏掉一整列。 */
 const SMALL_OVERFLOW = 40;
@@ -225,9 +225,9 @@ function colsLostAt(card: CardMeasure, k: number): number {
 /**
  * 计算每一排内部的像素宽度分配（纯函数）。
  *
- *   1) 排内选一张「接收卡」（优先盘中异动，其次我的持仓；都没有就取排尾）；
+ *   1) 排内选一张「接收卡」（优先我的持仓，其次盘中异动；都没有就取排尾）；
  *   2) 表格卡（不含接收卡）按「表格自然宽度」精确占位 → 列与列之间没有任何空气；
- *   3) 列表卡按模板权重分一部分剩余，接收卡拿最后的剩余；
+ *   3) 空态/列表卡按模板权重分剩余宽度（都带保底），表格接收卡拿最后的剩余；
  *   4) 装不下时降级隐藏次要列：优先「省下宽度 / 丢掉列数」最大者，
  *      同效率优先动已经降级过的卡（损失集中），且不把某张卡砍到全宽 50% 以下；
  *   5) 每排宽度之和 = 可用宽度 → 不多出一排，也不在右侧留白。
@@ -301,7 +301,7 @@ export function computeAutoLayout(
       if (k > 0) level.set(id, k);
     }
 
-    // 表格卡（不含接收卡）：按自然宽度精确占位
+    // 非接收卡的表格卡：按自然宽度精确占位
     let used = 0;
     for (const id of tables) {
       if (id === receiver) continue;
@@ -310,26 +310,49 @@ export function computeAutoLayout(
       used += w;
     }
 
-    // 剩余宽度：列表卡按模板权重分，接收卡拿最后的（保证整排正好铺满）
-    const pool = Math.max(0, avail - used - recvTableNeed - recvFloor);
     const weightOf = (id: string) => template[id] ?? 1;
-    const listWeight = lists.reduce((a, id) => a + weightOf(id), 0);
-    const recvWeight = receiver ? weightOf(receiver) : 0;
-    const totalWeight = listWeight + recvWeight || 1;
+    const recvIsTable = !!receiver && !!cards[receiver]?.measured;
 
-    let listUsed = 0;
-    for (const id of lists) {
-      const raw = FLEX_FLOOR + (pool * weightOf(id)) / totalWeight;
-      const w = Math.floor(raw);
-      px[id] = w;
-      listUsed += w;
-    }
-    if (receiver) {
-      const w = Math.max(0, avail - used - listUsed);
+    if (receiver && !recvIsTable) {
+      // 接收卡是空态/列表卡：它和同排其余空态卡一起按模板权重分剩余宽度
+      // （不再让接收卡独吞，也不重复扣保底 → 全空态时宽度仍接近模板比例）。
+      const flex = row.filter((id) => !cards[id]?.measured);
+      const wsum = flex.reduce((a, id) => a + weightOf(id), 0) || 1;
+      const floors = flex.reduce((a, id) => a + (id === receiver ? recvFloor : FLEX_FLOOR), 0);
+      const pool = Math.max(0, avail - used - floors);
+      let usedFlex = 0;
+      for (const id of flex) {
+        if (id === receiver) continue;
+        const floor = FLEX_FLOOR;
+        const w = Math.max(0, Math.floor(floor + (pool * weightOf(id)) / wsum));
+        px[id] = w;
+        usedFlex += w;
+      }
+      const w = Math.max(0, avail - used - usedFlex);
       px[receiver] = w;
       recv[receiver] = true;
-      // 接收卡多出来的宽度 = 卡片宽度 - 它自己的自然宽度（表格卡才用得上）
-      extra[receiver] = Math.max(0, w - recvTableNeed);
+      extra[receiver] = 0;
+    } else {
+      // 剩余宽度：列表卡按模板权重分，接收卡拿最后的（保证整排正好铺满）
+      const pool = Math.max(0, avail - used - recvTableNeed - recvFloor);
+      const listWeight = lists.reduce((a, id) => a + weightOf(id), 0);
+      const recvWeight = receiver ? weightOf(receiver) : 0;
+      const totalWeight = listWeight + recvWeight || 1;
+
+      let listUsed = 0;
+      for (const id of lists) {
+        const raw = FLEX_FLOOR + (pool * weightOf(id)) / totalWeight;
+        const w = Math.floor(raw);
+        px[id] = w;
+        listUsed += w;
+      }
+      if (receiver) {
+        const w = Math.max(0, avail - used - listUsed);
+        px[receiver] = w;
+        recv[receiver] = true;
+        // 接收卡多出来的宽度 = 卡片宽度 - 它自己的自然宽度（表格卡才用得上）
+        extra[receiver] = Math.max(0, w - recvTableNeed);
+      }
     }
 
     // 记录隐藏档位

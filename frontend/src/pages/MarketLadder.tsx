@@ -5,6 +5,7 @@ import { api } from "@/lib/api";
 interface LadderStock {
   code: string; name: string; price: number; chg_pct: number;
   board: number; amount: number; volume: number; concepts: string[];
+  reason?: string;
   first_seal_time?: string; seal_amount?: number; open_times?: number;
 }
 
@@ -220,6 +221,7 @@ export function MarketLadder() {
                       <th className="px-3 py-2 text-right font-medium">封单额</th>
                       <th className="px-3 py-2 text-right font-medium">炸板</th>
                       <th className="px-3 py-2 text-right font-medium">成交额</th>
+                      <th className="px-3 py-2 text-left font-medium">涨停原因</th>
                       <th className="px-3 py-2 text-left font-medium">概念</th>
                     </tr>
                   </thead>
@@ -234,6 +236,7 @@ export function MarketLadder() {
                         <td className="px-3 py-2 text-right">{formatAmount(s.seal_amount || 0)}</td>
                         <td className="px-3 py-2 text-right">{s.open_times && s.open_times > 0 ? <span className="text-orange-600 font-medium">{s.open_times}</span> : <span className="text-muted-foreground">—</span>}</td>
                         <td className="px-3 py-2 text-right">{formatAmount(s.amount)}</td>
+                        <td className="px-3 py-2 text-xs text-muted-foreground max-w-[240px] whitespace-normal break-words">{s.reason || "—"}</td>
                         <td className="px-3 py-2 text-xs text-muted-foreground">{(s.concepts || []).slice(0, 2).join(", ")}{(s.concepts || []).length > 2 ? "..." : ""}</td>
                       </tr>
                     ))}
@@ -267,6 +270,7 @@ export function MarketLadder() {
                       <th className="px-3 py-2 text-right font-medium">封板时间</th>
                       <th className="px-3 py-2 text-right font-medium">成交额</th>
                       <th className="px-3 py-2 text-right font-medium">炸板</th>
+                      <th className="px-3 py-2 text-left font-medium">涨停原因</th>
                       <th className="px-3 py-2 text-left font-medium">概念</th>
                     </tr>
                   </thead>
@@ -280,6 +284,7 @@ export function MarketLadder() {
                         <td className="px-3 py-2 text-right font-mono text-xs">{fmtSealTime(s.first_seal_time)}</td>
                         <td className="px-3 py-2 text-right">{formatAmount(s.amount)}</td>
                         <td className="px-3 py-2 text-right">{s.open_times && s.open_times > 0 ? <span className="text-orange-600 font-medium">{s.open_times}</span> : <span className="text-muted-foreground">—</span>}</td>
+                        <td className="px-3 py-2 text-xs text-muted-foreground max-w-[240px] whitespace-normal break-words">{s.reason || "—"}</td>
                         <td className="px-3 py-2 text-xs text-muted-foreground">{(s.concepts || []).slice(0, 3).join(", ")}{(s.concepts || []).length > 3 ? "..." : ""}</td>
                       </tr>
                     ))}

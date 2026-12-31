@@ -74,11 +74,9 @@ def auction_sentiment_check(date: str = "", stage: int = 0):
     for st in (2, 3, 4, 5):
         snap = _read_stage_result(date_str, st)
         report = _read_stage_narrative(date_str, st)
-        if not (snap or report):
-            continue
         card = by_stage.get(st)
         if snap is None and card is not None and not card.get("skip") and card.get("signals"):
-            # 改造前只落了 md：拿这一次的规则结果补一份快照，之后即固化不再重算
+            # 该阶段首次到达即固化规则快照（不依赖 LLM 是否可用），之后重进页面不再重算
             try:
                 from data.auction_sentiment_ai import save_stage_result_cache
 
@@ -88,6 +86,8 @@ def auction_sentiment_check(date: str = "", stage: int = 0):
                 snap = card
             except Exception:
                 snap = None
+        if not (snap or report):
+            continue
         if card is None:
             card = {"stage": st, "time": (snap or {}).get("time") or _STAGE_TIME.get(st, "")}
             stages.append(card)
